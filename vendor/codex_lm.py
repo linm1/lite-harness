@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import secrets
-import socket
 import threading
 import time
 import webbrowser
@@ -41,6 +40,53 @@ from vendor._lm_common import _make_retry_session, decode_jwt_claim
 
 logger = logging.getLogger(__name__)
 
+# Loopback hosts accepted by CODEX_OAUTH_CALLBACK_HOST env override.
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _validate_callback_host(host: str) -> str:
+    """Validate that *host* is a loopback address; raise ``ValueError`` if not.
+
+    Only ``127.0.0.1``, ``::1``, and ``localhost`` are accepted. Any other
+    value (including ``0.0.0.0`` or a LAN/public IP) is rejected to prevent
+    the OAuth callback server from binding on a non-loopback interface.
+
+    Args:
+        host: The host string to validate.
+
+    Returns:
+        The host string unchanged when valid.
+
+    Raises:
+        ValueError: When *host* is not a recognised loopback address.
+    """
+    if host not in _ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"CODEX_OAUTH_CALLBACK_HOST={host!r} is not a loopback address. "
+            "Only '127.0.0.1', '::1', and 'localhost' are permitted. "
+            "Set CODEX_OAUTH_CALLBACK_HOST to one of those values (or leave "
+            "it unset to use the default 127.0.0.1)."
+        )
+    return host
+
+
+def _redirect_uri_host(callback_host: str) -> str:
+    """Return the host to use in the OAuth redirect_uri for *callback_host*.
+
+    When *callback_host* is ``127.0.0.1`` (the default bind address), the
+    redirect_uri must use ``localhost`` for OAuth-provider compatibility.
+    ``localhost`` and ``::1`` are passed through unchanged.
+
+    Args:
+        callback_host: The validated loopback host string.
+
+    Returns:
+        ``"localhost"`` for ``127.0.0.1``; the input value otherwise.
+    """
+    if callback_host == "127.0.0.1":
+        return "localhost"
+    return callback_host
+
 
 class CodexTokenManager:
     """
@@ -54,8 +100,10 @@ class CodexTokenManager:
        (browser + localhost callback) or headless device-auth flow.
 
     Security note: The localhost callback server *always* binds to
-    ``127.0.0.1`` (or the ``CODEX_OAUTH_CALLBACK_HOST`` override) and never
-    to ``0.0.0.0``.
+    ``127.0.0.1`` (never ``0.0.0.0``).  The ``CODEX_OAUTH_CALLBACK_HOST``
+    env override is validated at construction time — only ``127.0.0.1``,
+    ``::1``, and ``localhost`` are accepted; anything else raises
+    ``ValueError`` immediately (fail-closed).
     """
 
     # -----------------------------------------------------------------------
@@ -79,6 +127,10 @@ class CodexTokenManager:
     # How many seconds before actual expiry we consider the token stale.
     _EXPIRY_BUFFER_SECONDS: int = 60
 
+    # Timeout (seconds) applied to every outbound HTTP request.  A hung
+    # connection will be aborted after this many seconds.
+    REQUEST_TIMEOUT: int = 30
+
     # -----------------------------------------------------------------------
     # JWT claim path for the Codex account id.
     # -----------------------------------------------------------------------
@@ -90,6 +142,10 @@ class CodexTokenManager:
         Args:
             config_dir: Directory used for the on-disk token cache.
                         Defaults to ``~/.config/codex-dspy``.
+
+        Raises:
+            ValueError: If ``CODEX_OAUTH_CALLBACK_HOST`` is set to a
+                        non-loopback address.
         """
         self.config_dir = Path(config_dir or Path.home() / ".config" / "codex-dspy")
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -104,8 +160,10 @@ class CodexTokenManager:
         # On-disk token cache (populated by _load_cached_token / _save_token).
         self._token_cache: Optional[Dict[str, Any]] = None
 
-        # Callback server configuration (overridable via env for containers).
-        self._callback_host: str = os.environ.get("CODEX_OAUTH_CALLBACK_HOST", "127.0.0.1")
+        # Callback server configuration — validated; only loopback addresses
+        # are accepted.  Raises ValueError for non-loopback overrides.
+        raw_host = os.environ.get("CODEX_OAUTH_CALLBACK_HOST", "127.0.0.1")
+        self._callback_host: str = _validate_callback_host(raw_host)
         self._callback_port: int = int(os.environ.get("CODEX_OAUTH_CALLBACK_PORT", "1455"))
 
         self._http = _make_retry_session()
@@ -205,6 +263,11 @@ class CodexTokenManager:
     def _build_authorize_url(self, challenge: str, state: str) -> str:
         """Assemble the PKCE authorization URL with all required parameters.
 
+        The ``redirect_uri`` always uses ``localhost`` (not the raw bind
+        address ``127.0.0.1``) for OAuth-provider compatibility, while the
+        server actually binds to ``127.0.0.1`` — both refer to the same
+        loopback interface.
+
         Args:
             challenge: The PKCE code_challenge (base64url, no padding).
             state: A random hex state value (16 bytes → 32 hex chars).
@@ -212,10 +275,11 @@ class CodexTokenManager:
         Returns:
             The full authorization URL as a string.
         """
+        redirect_host = _redirect_uri_host(self._callback_host)
         params: Dict[str, str] = {
             "client_id": self.CLIENT_ID,
             "response_type": "code",
-            "redirect_uri": f"http://localhost:{self._callback_port}/auth/callback",
+            "redirect_uri": f"http://{redirect_host}:{self._callback_port}/auth/callback",
             "scope": self.SCOPE,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
@@ -233,6 +297,9 @@ class CodexTokenManager:
     def _exchange_code(self, code: str, verifier: str) -> Dict[str, Any]:
         """Exchange an authorization code for tokens (PKCE auth-code flow).
 
+        The ``redirect_uri`` matches the one used in the authorization request
+        (uses ``localhost`` regardless of bind address for provider compat).
+
         Args:
             code: The authorization code received in the callback.
             verifier: The PKCE code_verifier matching the challenge used in the
@@ -241,7 +308,8 @@ class CodexTokenManager:
         Returns:
             The raw token response dict from the authorization server.
         """
-        redirect_uri = f"http://localhost:{self._callback_port}/auth/callback"
+        redirect_host = _redirect_uri_host(self._callback_host)
+        redirect_uri = f"http://{redirect_host}:{self._callback_port}/auth/callback"
         resp = self._http.post(
             self.TOKEN_URL,
             data={
@@ -251,6 +319,7 @@ class CodexTokenManager:
                 "client_id": self.CLIENT_ID,
                 "code_verifier": verifier,
             },
+            timeout=self.REQUEST_TIMEOUT,
         )
         resp.raise_for_status()
         return resp.json()
@@ -271,6 +340,7 @@ class CodexTokenManager:
                 "refresh_token": refresh_token,
                 "client_id": self.CLIENT_ID,
             },
+            timeout=self.REQUEST_TIMEOUT,
         )
         resp.raise_for_status()
         return resp.json()
@@ -307,14 +377,26 @@ class CodexTokenManager:
         2. Build authorize URL.
         3. Open browser.
         4. Start a one-shot HTTP server on 127.0.0.1:_callback_port.
-        5. Extract ?code= from the callback.
+        5. Extract ?code= and validate ?state= from the callback.
         6. Exchange code for tokens.
+
+        Security: the callback handler validates that the returned ``state``
+        matches the one we sent; a mismatch is treated as a possible CSRF
+        attempt and the flow fails without exchanging the code.
+
+        Only requests whose path starts with ``/auth/callback`` are treated
+        as the OAuth callback; any other path (e.g. ``/favicon.ico``) gets a
+        404 and does not consume the single callback slot.
+
+        ``server_close()`` is guaranteed to run in a ``finally`` block so
+        the ephemeral port is always released.
 
         Returns:
             Raw token response dict.
 
         Raises:
-            RuntimeError: If no authorization code is received in time.
+            RuntimeError: If no authorization code is received in time, or if
+                          the returned state does not match the expected state.
         """
         verifier, challenge = self._generate_pkce()
         state = secrets.token_hex(16)
@@ -323,10 +405,37 @@ class CodexTokenManager:
         received: Dict[str, Optional[str]] = {"code": None, "error": None}
         server_ready = threading.Event()
 
+        # Capture ``state`` in the closure so the handler can validate it.
+        expected_state = state
+        callback_path = "/auth/callback"
+
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
+                # Only handle the OAuth callback path; ignore everything else
+                # (e.g. /favicon.ico) so stray requests don't consume the slot.
+                if not parsed.path.startswith(callback_path):
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body><p>Not found.</p></body></html>")
+                    return
+
                 qs = parse_qs(parsed.query)
+                returned_state = (qs.get("state") or [None])[0]
+
+                # CSRF check: reject if state is missing or doesn't match.
+                if returned_state != expected_state:
+                    received["error"] = "state_mismatch"
+                    self.send_response(400)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(
+                        b"<html><body><p>Authentication failed: state mismatch. "
+                        b"Possible CSRF attempt. You may close this window.</p></body></html>"
+                    )
+                    return
+
                 received["code"] = (qs.get("code") or [None])[0]
                 received["error"] = (qs.get("error") or [None])[0]
                 self.send_response(200)
@@ -340,25 +449,28 @@ class CodexTokenManager:
             def log_message(self, fmt: str, *args: Any) -> None:  # noqa: N802
                 pass  # Suppress default access log output.
 
-        # Bind to the configured host (always 127.0.0.1 by default).
+        # Bind to the configured host (always a loopback address).
         server = HTTPServer((self._callback_host, self._callback_port), _Handler)
 
         def _serve() -> None:
             server_ready.set()
-            server.handle_request()  # Process exactly one callback request.
-            server.server_close()
+            try:
+                server.handle_request()  # Process exactly one callback request.
+            finally:
+                server.server_close()
 
         thread = threading.Thread(target=_serve, daemon=True)
         thread.start()
         server_ready.wait(timeout=5)
 
         logger.info("Opening browser for Codex authentication …")
+        redirect_host = _redirect_uri_host(self._callback_host)
         print(
             f"\n{'=' * 60}\n"
             f"Authenticate with ChatGPT / Codex:\n\n"
             f"  {url}\n\n"
             f"Waiting for callback on "
-            f"http://{self._callback_host}:{self._callback_port}/auth/callback …\n"
+            f"http://{redirect_host}:{self._callback_port}/auth/callback …\n"
             f"{'=' * 60}\n",
             flush=True,
         )
@@ -367,9 +479,16 @@ class CodexTokenManager:
         thread.join(timeout=300)  # 5-minute window.
 
         code = received.get("code")
+        error = received.get("error")
+
+        if error == "state_mismatch":
+            raise RuntimeError(
+                "Browser auth flow aborted: state parameter mismatch (possible CSRF attempt)"
+            )
         if not code:
-            error = received.get("error") or "timeout"
-            raise RuntimeError(f"Browser auth flow did not receive a code: {error}")
+            raise RuntimeError(
+                f"Browser auth flow did not receive a code: {error or 'timeout'}"
+            )
 
         return self._exchange_code(code, verifier)
 
@@ -385,6 +504,11 @@ class CodexTokenManager:
         3. Poll DEVICE_POLL_URL until authorized.
         4. Exchange the device token using DEVICE_REDIRECT_URI.
 
+        The poll loop handles ``authorization_pending`` and ``slow_down``
+        responses whether they arrive as HTTP 2xx or HTTP 400 bodies (the
+        OAuth device-flow spec allows either; providers differ).  Only
+        genuinely terminal errors cause the loop to abort.
+
         Returns:
             Raw token response dict.
 
@@ -394,6 +518,7 @@ class CodexTokenManager:
         resp = self._http.post(
             self.DEVICE_USERCODE_URL,
             json={"client_id": self.CLIENT_ID},
+            timeout=self.REQUEST_TIMEOUT,
         )
         resp.raise_for_status()
         device_data = resp.json()
@@ -421,9 +546,15 @@ class CodexTokenManager:
                     "device_code": device_code,
                     "redirect_uri": self.DEVICE_REDIRECT_URI,
                 },
+                timeout=self.REQUEST_TIMEOUT,
             )
-            poll_resp.raise_for_status()
-            poll_data = poll_resp.json()
+
+            # Parse the body BEFORE raising so we can handle authorization_pending
+            # and slow_down which may arrive as HTTP 400 bodies (RFC 8628 §3.5).
+            try:
+                poll_data = poll_resp.json()
+            except Exception:  # noqa: BLE001
+                poll_data = {}
 
             if "access_token" in poll_data:
                 logger.info("Device auth flow completed successfully.")
@@ -435,9 +566,20 @@ class CodexTokenManager:
             if error == "slow_down":
                 interval += 5
                 continue
-            raise RuntimeError(
-                f"Device auth failed: {poll_data.get('error_description', error)}"
-            )
+
+            # Not a pending/slow-down state — check for HTTP errors now.
+            try:
+                poll_resp.raise_for_status()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Device auth failed: {poll_data.get('error_description', error or str(exc))}"
+                ) from exc
+
+            # 2xx but with an unrecognised error field.
+            if error:
+                raise RuntimeError(
+                    f"Device auth failed: {poll_data.get('error_description', error)}"
+                )
 
         raise RuntimeError("Device auth flow timed out after 10 minutes.")
 
@@ -469,13 +611,30 @@ class CodexTokenManager:
     def _save_token(self, token_data: Dict[str, Any]) -> None:
         """Persist *token_data* to disk with owner-only permissions (0o600).
 
-        The ``chmod`` call is a no-op on Windows but harmless.
+        On POSIX the file is created atomically with ``os.open(O_CREAT|O_TRUNC,
+        0o600)`` so there is no window where the file exists with permissive
+        permissions before ``chmod`` runs.  On Windows ``os.open`` mode bits
+        are ignored; the subsequent ``os.chmod`` call is kept as a best-effort
+        no-op and silently swallowed on failure.
 
         Args:
             token_data: A normalized token dict (as returned by _prepare_token_data).
         """
-        with open(self.token_file, "w") as fh:
-            json.dump(token_data, fh, indent=2)
+        token_path = str(self.token_file)
+        try:
+            # Atomic owner-only create on POSIX; Windows ignores the mode arg.
+            fd = os.open(
+                token_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                0o600,
+            )
+            with os.fdopen(fd, "w") as fh:
+                json.dump(token_data, fh, indent=2)
+        except OSError:
+            # Fallback: plain open + chmod (e.g. on some Windows configurations
+            # where os.open behaves differently).
+            with open(self.token_file, "w") as fh:
+                json.dump(token_data, fh, indent=2)
         try:
             os.chmod(self.token_file, 0o600)
         except OSError:
@@ -503,18 +662,27 @@ class CodexTokenManager:
     def _is_token_valid(self, token_data: Dict[str, Any]) -> bool:
         """Return ``True`` if *token_data* has a valid, non-expiring access token.
 
-        Tokens with no ``expires_at`` field are treated as valid (the server
-        will return 401 if they are actually stale, which will trigger a forced
-        refresh).  Tokens with a parseable ``expires_at`` must have more than
-        ``_EXPIRY_BUFFER_SECONDS`` remaining.
+        A missing or unparseable ``expires_at`` is treated as EXPIRED so that
+        a corrupt cache forces a fresh token fetch rather than silently
+        returning a potentially stale token.
+
+        Args:
+            token_data: A token dict, typically from ``_load_cached_token``.
+
+        Returns:
+            ``True`` when the token has a parseable ``expires_at`` that is
+            more than ``_EXPIRY_BUFFER_SECONDS`` in the future; ``False``
+            otherwise (including when ``expires_at`` is missing or invalid).
         """
         raw_expiry = token_data.get("expires_at")
         if not raw_expiry:
-            return True
+            # Missing expiry → treat as expired (fail closed).
+            return False
         try:
             expires_at = datetime.fromisoformat(raw_expiry)
         except ValueError:
-            return True
+            # Unparseable expiry → treat as expired (fail closed).
+            return False
         return datetime.now() < (expires_at - timedelta(seconds=self._EXPIRY_BUFFER_SECONDS))
 
     def _update_memory_cache(self, token_data: Dict[str, Any]) -> None:
