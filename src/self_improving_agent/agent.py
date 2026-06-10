@@ -45,15 +45,16 @@ class SelfImprovingAgent(dspy.Module):
         best: dspy.Prediction | None = None
 
         for attempt in range(self.max_steps):
-            config = {"rollout_id": attempt} if attempt > 0 else None
-            prediction = self.generate(
+            gen_kwargs: dict[str, Any] = dict(
                 goal=goal,
                 rubric=rubric,
                 recalled_rules=recalled_rules,
                 evidence=prior_evidence,
                 feedback=feedback,
-                config=config,
             )
+            if attempt > 0:
+                gen_kwargs["config"] = {"rollout_id": attempt}
+            prediction = self.generate(**gen_kwargs)
 
             experiment_results = [
                 self.lab.run_experiment(plan) for plan in prediction.experiments

@@ -333,3 +333,87 @@ def test_public_constructor_can_be_used_with_real_dspy_predictors(fake_memory, f
     assert callable(agent.generate)
     assert callable(agent.grade)
     assert callable(agent.distill)
+
+
+# ---------------------------------------------------------------------------
+# Regression: config=None must not crash _forward_preprocess (real dspy path)
+# ---------------------------------------------------------------------------
+
+import json as _json
+
+
+class _FakeMsg:
+    """Minimal message object matching OpenAI chat completion message shape."""
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.tool_calls = None
+        self.reasoning_content = None
+
+
+class _FakeChoice:
+    def __init__(self, content: str) -> None:
+        self.message = _FakeMsg(content)
+        self.finish_reason = "stop"
+        self.logprobs = None
+
+
+class _FakeResponse:
+    """Minimal OpenAI chat-completion-style response that dspy.BaseLM._process_completion accepts."""
+    def __init__(self, content: str) -> None:
+        self.choices = [_FakeChoice(content)]
+        self.model = "fake"
+        self.usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        self._hidden_params = {}
+
+
+# A single JSON blob that satisfies all three signatures' output fields:
+# GenerateAnswer  -> answer, experiments, learned_rules
+# GradeEvidence   -> passed, feedback, missing, score
+# DistillRules    -> learned_rules
+# JSONAdapter filters to only the fields in the active signature, so extra fields are harmless.
+_ALL_FIELDS_CONTENT = _json.dumps({
+    "answer": "test answer",
+    "experiments": [],
+    "learned_rules": [],
+    "passed": True,
+    "feedback": "ok",
+    "missing": [],
+    "score": 1.0,
+    "reasoning": "canned",  # ChainOfThought may inject this field
+})
+
+
+class _FakeBaseLM(dspy.BaseLM):
+    """Returns canned JSON so dspy adapters can parse it without a network call.
+    Exercises the REAL dspy.Predict._forward_preprocess path.
+    """
+    def __init__(self) -> None:
+        super().__init__(model="fake", cache=False)
+        self.calls: list[dict] = []
+
+    def forward(self, prompt=None, messages=None, **kwargs):
+        self.calls.append(dict(kwargs))
+        return _FakeResponse(_ALL_FIELDS_CONTENT)
+
+
+def test_forward_runs_through_real_dspy_predictors_without_config_none_crash(
+    fake_memory, fake_lab
+):
+    """Regression: passing config=None to dspy.Predict raised TypeError on attempt 0.
+
+    This test exercises the REAL dspy.Predict._forward_preprocess path (via a
+    FakeBaseLM, not a **kwargs double) so the bug would have been caught.
+    """
+    lm = _FakeBaseLM()
+    # Use ChainOfThought + JSONAdapter so _forward_preprocess is invoked for real.
+    dspy.configure(lm=lm, adapter=dspy.JSONAdapter())
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        max_steps=1,
+        # Do NOT inject scripted doubles — let the agent use default dspy predictors.
+    )
+    # Must NOT raise: TypeError: 'NoneType' object is not a mapping
+    result = agent(goal="g", rubric="r")
+    assert result is not None
