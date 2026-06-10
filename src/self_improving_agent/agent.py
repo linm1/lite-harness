@@ -33,3 +33,135 @@ class SelfImprovingAgent(dspy.Module):
         self.generate = generate or dspy.ChainOfThought(GenerateAnswer)
         self.grade = grade or dspy.ChainOfThought(GradeEvidence)
         self.distill = distill or dspy.ChainOfThought(DistillRules)
+
+    # ------------------------------------------------------------------
+    # Main control flow
+    # ------------------------------------------------------------------
+
+    def forward(self, *, goal: str, rubric: str) -> dspy.Prediction:
+        recalled_rules = self.memory.recall(topic=goal)
+        feedback: str = ""
+        prior_evidence: list[str] = []
+        best: dspy.Prediction | None = None
+
+        for attempt in range(self.max_steps):
+            config = {"rollout_id": attempt} if attempt else None
+            prediction = self.generate(
+                goal=goal,
+                rubric=rubric,
+                recalled_rules=recalled_rules,
+                evidence=prior_evidence,
+                feedback=feedback,
+                config=config,
+            )
+
+            experiment_results = [
+                self.lab.run_experiment(plan) for plan in prediction.experiments
+            ]
+
+            # Evidence for THIS attempt only (fed to judge)
+            evidence = [
+                prediction.answer,
+                *[r.model_dump_json() for r in experiment_results],
+            ]
+
+            # Accumulate across attempts (fed to generator next round)
+            prior_evidence = list(prior_evidence) + evidence
+
+            raw_grade = self._grade(rubric=rubric, evidence=evidence)
+            grade = self._coerce_grade(raw_grade)
+
+            current = dspy.Prediction(
+                answer=prediction.answer,
+                experiments=experiment_results,
+                learned_rules=list(prediction.learned_rules or []),
+                grade=grade,
+                attempts=attempt + 1,
+            )
+            best = self._choose_better(best, current)
+
+            if self._passed(grade):
+                learned_rules = self._distill_and_remember(
+                    goal=goal,
+                    rubric=rubric,
+                    answer=prediction.answer,
+                    evidence=evidence,
+                    recalled_rules=recalled_rules,
+                )
+                return dspy.Prediction(
+                    answer=prediction.answer,
+                    experiments=experiment_results,
+                    learned_rules=learned_rules,
+                    grade=grade,
+                    attempts=attempt + 1,
+                )
+
+            feedback = grade.feedback
+
+        # All attempts exhausted without passing — return best failed prediction
+        return best  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------
+    # Helper methods
+    # ------------------------------------------------------------------
+
+    def _grade(self, *, rubric: str, evidence: list[str]) -> Any:
+        if self.judge_lm is None:
+            return self.grade(rubric=rubric, evidence=evidence)
+        with dspy.context(lm=self.judge_lm):
+            return self.grade(rubric=rubric, evidence=evidence)
+
+    @staticmethod
+    def _coerce_grade(raw: Any) -> GradeResult:
+        if isinstance(raw, GradeResult):
+            return raw
+        if isinstance(raw, dict):
+            payload = raw
+        else:
+            payload = {
+                attr: getattr(raw, attr)
+                for attr in ("passed", "feedback", "missing", "score")
+                if hasattr(raw, attr)
+            }
+        return GradeResult.model_validate(payload)
+
+    def _passed(self, grade: GradeResult) -> bool:
+        if self.pass_threshold is not None and grade.score is not None:
+            return grade.passed and grade.score >= self.pass_threshold
+        return grade.passed
+
+    @staticmethod
+    def _choose_better(
+        best: dspy.Prediction | None,
+        current: dspy.Prediction,
+    ) -> dspy.Prediction:
+        if best is None:
+            return current
+        best_grade: GradeResult = best.grade
+        cur_grade: GradeResult = current.grade
+        best_score = best_grade.score if best_grade.score is not None else (1.0 if best_grade.passed else 0.0)
+        cur_score = cur_grade.score if cur_grade.score is not None else (1.0 if cur_grade.passed else 0.0)
+        return current if cur_score >= best_score else best
+
+    def _distill_and_remember(
+        self,
+        *,
+        goal: str,
+        rubric: str,
+        answer: str,
+        evidence: list[str],
+        recalled_rules: list[str],
+    ) -> list[LearnedRule]:
+        raw = self.distill(
+            goal=goal,
+            rubric=rubric,
+            answer=answer,
+            evidence=evidence,
+            recalled_rules=recalled_rules,
+        )
+        learned_rules: list[LearnedRule] = []
+        for item in raw.learned_rules or []:
+            lr = item if isinstance(item, LearnedRule) else LearnedRule.model_validate(item)
+            self.memory.remember(rule=lr.rule, evidence=lr.evidence)
+            learned_rules.append(lr)
+        return learned_rules

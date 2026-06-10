@@ -66,3 +66,233 @@ def test_agent_stores_configuration(fake_memory, fake_lab):
     assert agent.lab is fake_lab
     assert agent.judge_lm == "judge"
     assert agent.max_steps == 3
+
+
+# ---------------------------------------------------------------------------
+# Scripted predictor test doubles
+# ---------------------------------------------------------------------------
+
+import dspy
+
+
+class ScriptedGenerate:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return dspy.Prediction(answer="answer v1", experiments=["plan A", "plan B"], learned_rules=[])
+
+
+class PassingGrade:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return dspy.Prediction(passed=True, feedback="ok", missing=[], score=1.0)
+
+
+class EmptyDistill:
+    def __call__(self, **kwargs):
+        return dspy.Prediction(learned_rules=[])
+
+
+class SequentialGrade:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return dspy.Prediction(**self.outcomes.pop(0))
+
+
+# ---------------------------------------------------------------------------
+# Scenario 1+2: recall-first + experiments-as-evidence
+# ---------------------------------------------------------------------------
+
+def test_recall_happens_before_generation_and_experiments_become_evidence(fake_memory, fake_lab):
+    generate = ScriptedGenerate()
+    grade = PassingGrade()
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        generate=generate,
+        grade=grade,
+        distill=EmptyDistill(),
+    )
+    result = agent(goal="improve tests", rubric="must pass")
+    assert fake_memory.calls[0] == ("recall", "improve tests")
+    assert generate.calls[0]["recalled_rules"] == ["Prefer small experiments"]
+    assert fake_lab.calls == ["plan A", "plan B"]
+    assert "answer v1" in grade.calls[0]["evidence"]
+    assert any("logs:plan A" in item for item in grade.calls[0]["evidence"])
+    assert result.answer == "answer v1"
+
+
+# ---------------------------------------------------------------------------
+# Scenario 3: independent judge context
+# ---------------------------------------------------------------------------
+
+from unittest.mock import patch
+
+
+def test_grading_runs_inside_judge_lm_context(fake_memory, fake_lab):
+    generate = ScriptedGenerate()
+    grade = PassingGrade()
+    judge_lm = object()
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=judge_lm,
+        generate=generate,
+        grade=grade,
+        distill=EmptyDistill(),
+    )
+    with patch("self_improving_agent.agent.dspy.context") as context_mock:
+        context_mock.return_value.__enter__.return_value = None
+        context_mock.return_value.__exit__.return_value = None
+        agent(goal="goal", rubric="rubric")
+    context_mock.assert_called_with(lm=judge_lm)
+
+
+# ---------------------------------------------------------------------------
+# Scenario 4: retry with feedback, stop on pass
+# ---------------------------------------------------------------------------
+
+def test_failed_grade_retries_with_feedback_then_stops_on_pass(fake_memory, fake_lab):
+    generate = ScriptedGenerate()
+    grade = SequentialGrade([
+        {"passed": False, "feedback": "missing evidence", "missing": ["evidence"], "score": 0.2},
+        {"passed": True, "feedback": "ok", "missing": [], "score": 1.0},
+    ])
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        max_steps=3,
+        generate=generate,
+        grade=grade,
+        distill=EmptyDistill(),
+    )
+    result = agent(goal="goal", rubric="rubric")
+    assert len(generate.calls) == 2
+    assert generate.calls[1]["feedback"] == "missing evidence"
+    assert result.attempts == 2
+    assert result.grade.passed is True
+
+
+# ---------------------------------------------------------------------------
+# Scenario 6: max_steps bounds failed attempts
+# ---------------------------------------------------------------------------
+
+def test_max_steps_bounds_failed_attempts(fake_memory, fake_lab):
+    generate = ScriptedGenerate()
+    grade = SequentialGrade([
+        {"passed": False, "feedback": "bad 1", "missing": [], "score": 0.1},
+        {"passed": False, "feedback": "bad 2", "missing": [], "score": 0.2},
+        {"passed": True, "feedback": "should not be reached", "missing": [], "score": 1.0},
+    ])
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        max_steps=2,
+        generate=generate,
+        grade=grade,
+        distill=EmptyDistill(),
+    )
+    result = agent(goal="goal", rubric="rubric")
+    assert len(generate.calls) == 2
+    assert len(grade.calls) == 2
+    assert result.attempts == 2
+    assert result.grade.feedback == "bad 2"
+    assert result.experiments
+    assert result.learned_rules == []
+    assert fake_memory.remembered == []
+
+
+# ---------------------------------------------------------------------------
+# Scenario 5: persist distilled rules only after pass
+# ---------------------------------------------------------------------------
+
+from self_improving_agent.models import LearnedRule
+
+
+class RuleDistill:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return dspy.Prediction(
+            learned_rules=[
+                LearnedRule(
+                    rule="Use evidence-backed retries",
+                    evidence="grade passed after experiment",
+                )
+            ]
+        )
+
+
+def test_rules_are_remembered_only_after_pass(fake_memory, fake_lab):
+    distill = RuleDistill()
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        generate=ScriptedGenerate(),
+        grade=PassingGrade(),
+        distill=distill,
+    )
+    result = agent(goal="goal", rubric="rubric")
+    assert fake_memory.remembered == [("Use evidence-backed retries", "grade passed after experiment")]
+    assert result.learned_rules[0].rule == "Use evidence-backed retries"
+    assert len(distill.calls) == 1
+
+
+def test_failed_attempts_do_not_write_raw_failure_notes(fake_memory, fake_lab):
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        max_steps=1,
+        generate=ScriptedGenerate(),
+        grade=SequentialGrade([
+            {"passed": False, "feedback": "raw failure note", "missing": ["x"], "score": 0.0},
+        ]),
+        distill=RuleDistill(),
+    )
+    result = agent(goal="goal", rubric="rubric")
+    assert result.grade.passed is False
+    assert fake_memory.remembered == []
+
+
+# ---------------------------------------------------------------------------
+# Decision #5 locking test: evidence-scope split
+# ---------------------------------------------------------------------------
+
+def test_generator_sees_history_but_judge_sees_only_current_attempt(fake_memory, fake_lab):
+    generate = ScriptedGenerate()
+    grade = SequentialGrade([
+        {"passed": False, "feedback": "need more", "missing": [], "score": 0.2},
+        {"passed": True, "feedback": "ok", "missing": [], "score": 1.0},
+    ])
+    agent = SelfImprovingAgent(
+        memory=fake_memory,
+        lab=fake_lab,
+        judge_lm=None,
+        max_steps=3,
+        generate=generate,
+        grade=grade,
+        distill=EmptyDistill(),
+    )
+    agent(goal="g", rubric="r")
+    # attempt 1 generator sees empty history; attempt 2 generator sees attempt-1 evidence accumulated
+    assert generate.calls[0]["evidence"] == []
+    assert len(generate.calls[1]["evidence"]) > 0
+    assert any("answer v1" in str(x) or "logs:" in str(x) for x in generate.calls[1]["evidence"])
+    # judge sees ONLY the current attempt each time -> equal length both calls (no growing concatenation)
+    assert len(grade.calls[0]["evidence"]) == len(grade.calls[1]["evidence"])
