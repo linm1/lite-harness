@@ -1015,23 +1015,81 @@ class CodexLM(BaseLM):
         Usage is extracted from the ``response.completed`` event's
         ``data.response.usage`` key when present.
 
+        Implements correct SSE framing: multiple ``data:`` lines within one
+        event block (separated by blank lines) are concatenated with ``"\\n"``
+        before JSON-parsing, per the SSE specification.  A malformed JSON
+        payload for one event is logged at debug level and skipped; later
+        events continue normally.  ``data: [DONE]`` sentinels are handled
+        gracefully (stream terminates, no JSONDecodeError).
+
         Args:
-            lines: List of raw SSE lines as returned by
-                ``requests.Response.iter_lines()``.
+            lines: Iterable of raw SSE lines as returned by
+                ``requests.Response.iter_lines()``.  Lines may be ``str``
+                or ``bytes``; bytes are decoded as UTF-8 (with replacement).
 
         Returns:
             A raw dict shaped for ``_ChatResponse``::
 
                 {
                     "choices": [{"message": {"role": "assistant", "content": ...},
-                                 "finish_reason": "stop"}],
+                                 "finish_reason": "stop" | "length"}],
                     "model": self.model,
                     "usage": {"prompt_tokens": int, "completion_tokens": int},
                 }
         """
         accumulated_text = ""
         usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        finish_reason = "stop"
+        done = False
+
+        # Per-event state (reset at each blank-line boundary).
         current_event_type: Optional[str] = None
+        data_buffer: List[str] = []
+
+        def _flush_event() -> None:
+            """Process the buffered data lines for the current event."""
+            nonlocal accumulated_text, usage, finish_reason, done
+
+            if not data_buffer:
+                return
+
+            joined = "\n".join(data_buffer)
+
+            # Handle the [DONE] sentinel (OpenAI-style end-of-stream marker).
+            if joined.strip() == "[DONE]":
+                done = True
+                return
+
+            try:
+                data = json.loads(joined)
+            except json.JSONDecodeError:
+                logger.debug("SSE: malformed JSON event skipped: %r", joined[:120])
+                return
+
+            # Determine the event type from the JSON payload's "type" field
+            # first, falling back to the event: header line.
+            payload_type = data.get("type") or current_event_type or ""
+
+            if payload_type == "response.output_text.delta":
+                delta = data.get("delta", "")
+                if isinstance(delta, str):
+                    accumulated_text += delta
+
+            elif payload_type in _SSE_TERMINAL_EVENTS:
+                # Extract usage when present.
+                response_obj = data.get("response", {}) or {}
+                raw_usage = response_obj.get("usage", {}) or {}
+                if raw_usage:
+                    usage = {
+                        "prompt_tokens": int(raw_usage.get("input_tokens", 0)),
+                        "completion_tokens": int(raw_usage.get("output_tokens", 0)),
+                    }
+                # Map the terminal event type to a finish_reason.
+                if payload_type == "response.incomplete":
+                    finish_reason = "length"
+                else:
+                    finish_reason = "stop"
+                done = True
 
         for line in lines:
             # Decode bytes if needed (iter_lines can yield bytes on some platforms).
@@ -1044,41 +1102,29 @@ class CodexLM(BaseLM):
                 current_event_type = line[len("event:"):].strip()
 
             elif line.startswith("data:"):
-                data_str = line[len("data:"):].strip()
-                if not data_str:
-                    continue
-                try:
-                    data = json.loads(data_str)
-                except json.JSONDecodeError:
-                    logger.debug("SSE: non-JSON data line skipped: %r", data_str[:80])
-                    continue
-
-                if current_event_type == "response.output_text.delta":
-                    delta = data.get("delta", "")
-                    if isinstance(delta, str):
-                        accumulated_text += delta
-
-                elif current_event_type in _SSE_TERMINAL_EVENTS:
-                    # Extract usage from completed event if available.
-                    response_obj = data.get("response", {}) or {}
-                    raw_usage = response_obj.get("usage", {}) or {}
-                    if raw_usage:
-                        usage = {
-                            "prompt_tokens": int(raw_usage.get("input_tokens", 0)),
-                            "completion_tokens": int(raw_usage.get("output_tokens", 0)),
-                        }
-                    # Terminal event — stop processing further lines.
-                    break
+                # Strip the "data:" prefix and one optional leading space per spec.
+                raw_value = line[len("data:"):]
+                if raw_value.startswith(" "):
+                    raw_value = raw_value[1:]
+                data_buffer.append(raw_value)
 
             elif line == "":
-                # Blank line = event separator; reset current event type.
+                # Blank line = event boundary: flush and reset per-event state.
+                _flush_event()
                 current_event_type = None
+                data_buffer = []
+                if done:
+                    break
+
+        # Flush any trailing event not followed by a blank line (EOF case).
+        if not done:
+            _flush_event()
 
         return {
             "choices": [
                 {
                     "message": {"role": "assistant", "content": accumulated_text},
-                    "finish_reason": "stop",
+                    "finish_reason": finish_reason,
                 }
             ],
             "model": self.model,
@@ -1127,23 +1173,23 @@ class CodexLM(BaseLM):
         for attempt in range(3):
             headers = self._build_headers(token)
             try:
-                response = http.post(
+                with http.post(
                     self.RESPONSES_ENDPOINT,
                     json=request_body,
                     headers=headers,
                     stream=True,
                     timeout=self.REQUEST_TIMEOUT,
-                )
+                ) as response:
+                    if response.status_code == 401:
+                        logger.warning(
+                            "Access token rejected (401) — refreshing (attempt %d/3)", attempt + 1
+                        )
+                        token = self.token_manager.get_token(force_refresh=True)
+                        continue
 
-                if response.status_code == 401:
-                    logger.warning(
-                        "Access token rejected (401) — refreshing (attempt %d/3)", attempt + 1
-                    )
-                    token = self.token_manager.get_token(force_refresh=True)
-                    continue
+                    response.raise_for_status()
+                    lines = list(response.iter_lines())
 
-                response.raise_for_status()
-                lines = list(response.iter_lines())
                 return self._parse_sse_stream(lines)
 
             except requests.exceptions.Timeout:

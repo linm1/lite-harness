@@ -72,13 +72,30 @@ def _sse_lines(events: List[Dict[str, Any]]) -> List[str]:
     return [line for line in text.splitlines()]
 
 
-def _make_sse_response(events: List[Dict[str, Any]]) -> MagicMock:
-    """Mock requests.Response that streams the given SSE events via iter_lines()."""
+def _cm_mock_response(status_code: int = 200, events: Optional[List[Dict[str, Any]]] = None) -> MagicMock:
+    """Return a MagicMock response with context-manager support (__enter__ returns self).
+
+    This is required because ``_make_request`` now uses ``with http.post(...) as response``
+    and the response object must return *itself* from ``__enter__`` so attribute accesses
+    (status_code, iter_lines, raise_for_status) remain on the correct mock.
+    """
     resp = MagicMock()
-    resp.status_code = 200
+    resp.status_code = status_code
     resp.raise_for_status = MagicMock()
-    resp.iter_lines.return_value = iter(_sse_lines(events))
+    if events is not None:
+        resp.iter_lines.return_value = iter(_sse_lines(events))
+    resp.__enter__ = MagicMock(return_value=resp)
+    resp.__exit__ = MagicMock(return_value=False)
     return resp
+
+
+def _make_sse_response(events: List[Dict[str, Any]]) -> MagicMock:
+    """Mock requests.Response that streams the given SSE events via iter_lines().
+
+    The mock supports the context-manager protocol (``with http.post(...) as r``),
+    returning *itself* from ``__enter__`` so that callers see the same object.
+    """
+    return _cm_mock_response(status_code=200, events=events)
 
 
 def _typical_sse_events(
@@ -403,11 +420,7 @@ class TestForward:
 
         def fake_post(url, json=None, headers=None, stream=None, timeout=None):
             captured_headers.update(headers or {})
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.raise_for_status = MagicMock()
-            resp.iter_lines.return_value = iter(_sse_lines(_typical_sse_events()))
-            return resp
+            return _cm_mock_response(status_code=200, events=_typical_sse_events())
 
         lm._http = MagicMock()
         lm._http.post.side_effect = fake_post
@@ -429,11 +442,7 @@ class TestForward:
 
         def fake_post(url, json=None, headers=None, stream=None, timeout=None):
             captured_kwargs["timeout"] = timeout
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.raise_for_status = MagicMock()
-            resp.iter_lines.return_value = iter(_sse_lines(_typical_sse_events()))
-            return resp
+            return _cm_mock_response(status_code=200, events=_typical_sse_events())
 
         lm._http = MagicMock()
         lm._http.post.side_effect = fake_post
@@ -513,15 +522,9 @@ class TestForward401Handling:
 
         def fake_post(url, json=None, headers=None, stream=None, timeout=None):
             call_count[0] += 1
-            resp = MagicMock()
             if call_count[0] == 1:
-                resp.status_code = 401
-                resp.raise_for_status = MagicMock()
-            else:
-                resp.status_code = 200
-                resp.raise_for_status = MagicMock()
-                resp.iter_lines.return_value = iter(_sse_lines(success_events))
-            return resp
+                return _cm_mock_response(status_code=401)
+            return _cm_mock_response(status_code=200, events=success_events)
 
         lm._http = MagicMock()
         lm._http.post.side_effect = fake_post
@@ -541,10 +544,7 @@ class TestForward401Handling:
         lm = _make_lm(token_manager=tm)
 
         def fake_post(url, json=None, headers=None, stream=None, timeout=None):
-            resp = MagicMock()
-            resp.status_code = 401
-            resp.raise_for_status = MagicMock()
-            return resp
+            return _cm_mock_response(status_code=401)
 
         lm._http = MagicMock()
         lm._http.post.side_effect = fake_post
@@ -568,7 +568,7 @@ class TestAforward:
         }
         lm._make_request = MagicMock(return_value=raw)
 
-        result = asyncio.get_event_loop().run_until_complete(lm.aforward(prompt="hi"))
+        result = asyncio.run(lm.aforward(prompt="hi"))
         assert result.choices[0].message.content == "async result"
 
     def test_aforward_cache_hit_sets_cache_hit_flag(self):
@@ -586,7 +586,7 @@ class TestAforward:
             resp2 = await lm.aforward(prompt="async cache test")
             return resp2
 
-        resp2 = asyncio.get_event_loop().run_until_complete(_run())
+        resp2 = asyncio.run(_run())
         assert lm._make_request.call_count == 1
         assert getattr(resp2, "cache_hit", False) is True
 
@@ -599,7 +599,7 @@ class TestAforward:
         }
         lm._make_request = MagicMock(return_value=raw)
 
-        asyncio.get_event_loop().run_until_complete(lm.aforward(prompt="unique async prompt 1234"))
+        asyncio.run(lm.aforward(prompt="unique async prompt 1234"))
         usage = lm.get_usage()
         assert usage["input_tokens"] == 4
         assert usage["output_tokens"] == 2
@@ -772,3 +772,229 @@ class TestMakeRequest:
 
         call_kwargs = lm._http.post.call_args[1]
         assert call_kwargs.get("stream") is True
+
+
+# ---------------------------------------------------------------------------
+# 10. SSE multi-line framing (FIX 1) — RED-first for multi-line frame test
+# ---------------------------------------------------------------------------
+
+
+class TestSseMultiLineFraming:
+    """Tests for proper SSE event framing (multi-line data: lines joined before parse)."""
+
+    def test_multi_line_data_frame_parsed_correctly(self):
+        """RED-first: an event whose JSON is split across two data: lines must be
+        joined before parsing and the delta contribution collected.
+
+        Current (broken) behaviour: each data: line is parsed independently, so
+        the first half-JSON raises JSONDecodeError and the delta is silently
+        dropped.  After FIX 1 the two lines must be joined to produce valid JSON
+        and "hi" must appear in the accumulated text.
+        """
+        lm = _make_lm()
+        # Split JSON across two data: lines — valid once joined with "\n".
+        lines = [
+            'event: response.output_text.delta',
+            'data: {"type":"response.output_text.delta",',
+            'data:  "delta":"hi"}',
+            '',  # blank line = event boundary
+            'event: response.completed',
+            'data: {}',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "hi"
+
+    def test_bytes_input_decoded_correctly(self):
+        """Feed b"data: {...}" bytes lines; parser must decode and parse them."""
+        lm = _make_lm()
+        payload = json.dumps({"type": "response.output_text.delta", "delta": "byte"})
+        lines: List[Any] = [
+            b"event: response.output_text.delta",
+            f"data: {payload}".encode("utf-8"),
+            b"",
+            b"event: response.completed",
+            b"data: {}",
+            b"",
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "byte"
+
+    def test_malformed_json_in_one_event_does_not_crash(self):
+        """Malformed JSON in one event must be skipped; later valid events still
+        accumulate.  The parse error must NOT propagate as an exception."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "good"})
+        lines = [
+            # Bad event — malformed JSON
+            'event: response.output_text.delta',
+            'data: {this is not valid json}',
+            '',
+            # Good event after the bad one
+            'event: response.output_text.delta',
+            f'data: {good_payload}',
+            '',
+            'event: response.completed',
+            'data: {}',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        # No exception, and "good" delta from the valid event is present
+        assert result["choices"][0]["message"]["content"] == "good"
+
+    def test_done_sentinel_terminates_cleanly(self):
+        """data: [DONE] must terminate the stream without raising JSONDecodeError."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "text"})
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {good_payload}',
+            '',
+            'data: [DONE]',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "text"
+
+    def test_delta_event_missing_delta_field_contributes_nothing(self):
+        """A delta event without a 'delta' key must not crash and contributes nothing."""
+        lm = _make_lm()
+        no_delta_payload = json.dumps({"type": "response.output_text.delta"})
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {no_delta_payload}',
+            '',
+            'event: response.completed',
+            'data: {}',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == ""
+
+    def test_delta_event_non_string_delta_ignored(self):
+        """A delta event whose 'delta' is a non-string (e.g. number) is ignored safely."""
+        lm = _make_lm()
+        numeric_delta_payload = json.dumps({"type": "response.output_text.delta", "delta": 42})
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {numeric_delta_payload}',
+            '',
+            'event: response.completed',
+            'data: {}',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == ""
+
+    def test_eof_without_trailing_blank_flushes_last_event(self):
+        """EOF without a trailing blank line must still flush the buffered event."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "flush"})
+        # No trailing blank after the last event
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {good_payload}',
+            # NO blank line here — EOF
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "flush"
+
+    def test_type_field_in_data_drives_delta_detection(self):
+        """When the JSON payload's 'type' field is response.output_text.delta the
+        delta must be accumulated even if the event: line type is absent."""
+        lm = _make_lm()
+        # No event: line — rely on type field in JSON only
+        payload = json.dumps({"type": "response.output_text.delta", "delta": "typedriven"})
+        completed = json.dumps({"type": "response.completed"})
+        lines = [
+            f'data: {payload}',
+            '',
+            f'data: {completed}',
+            '',
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "typedriven"
+
+
+# ---------------------------------------------------------------------------
+# 11. finish_reason from terminal event type (FIX 3)
+# ---------------------------------------------------------------------------
+
+
+class TestFinishReasonFromTerminalEvent:
+    def test_response_completed_yields_stop(self):
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "x"}},
+            {"type": "response.completed", "data": {}},
+        ]
+        result = lm._parse_sse_stream(_sse_lines(events))
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_response_done_yields_stop(self):
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "x"}},
+            {"type": "response.done", "data": {}},
+        ]
+        result = lm._parse_sse_stream(_sse_lines(events))
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_response_incomplete_yields_length(self):
+        """RED-first: response.incomplete must produce finish_reason='length', not 'stop'."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "partial"}},
+            {"type": "response.incomplete", "data": {}},
+        ]
+        result = lm._parse_sse_stream(_sse_lines(events))
+        assert result["choices"][0]["finish_reason"] == "length"
+
+
+# ---------------------------------------------------------------------------
+# 12. _make_request closes streaming response (FIX 2)
+# ---------------------------------------------------------------------------
+
+
+class TestMakeRequestClosesResponse:
+    def test_streaming_response_closed_on_success_path(self):
+        """The streaming Response's __exit__ must be called on the success path."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        events = _typical_sse_events(deltas=["ok"])
+        mock_resp = _cm_mock_response(status_code=200, events=events)
+        lm._http = MagicMock()
+        lm._http.post.return_value = mock_resp
+
+        lm._make_request(lm._build_request([{"role": "user", "content": "hi"}]))
+
+        mock_resp.__exit__.assert_called_once()
+
+    def test_streaming_response_closed_on_401_then_retry(self):
+        """Both the 401 response and the success response must have __exit__ called."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        responses: List[MagicMock] = []
+        call_count = [0]
+
+        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                r = _cm_mock_response(status_code=401)
+            else:
+                r = _cm_mock_response(status_code=200, events=_typical_sse_events(deltas=["ok"]))
+            responses.append(r)
+            return r
+
+        lm._http = MagicMock()
+        lm._http.post.side_effect = fake_post
+
+        lm._make_request(lm._build_request([{"role": "user", "content": "hi"}]))
+
+        # Two POST calls made (401 attempt + success attempt)
+        assert call_count[0] == 2
+        # Both responses must have had __exit__ called (i.e. the context manager closed)
+        for r in responses:
+            r.__exit__.assert_called_once()
