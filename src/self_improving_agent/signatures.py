@@ -22,7 +22,7 @@ class GradeEvidence(dspy.Signature):
     passed: bool = dspy.OutputField()
     feedback: str = dspy.OutputField()
     missing: list[str] = dspy.OutputField()
-    score: float = dspy.OutputField(desc="Optional confidence/quality score from 0.0 to 1.0")
+    score: float | None = dspy.OutputField(desc="Optional confidence/quality score from 0.0 to 1.0")
 
 
 class DistillRules(dspy.Signature):
