@@ -45,7 +45,7 @@ class SelfImprovingAgent(dspy.Module):
         best: dspy.Prediction | None = None
 
         for attempt in range(self.max_steps):
-            config = {"rollout_id": attempt} if attempt else None
+            config = {"rollout_id": attempt} if attempt > 0 else None
             prediction = self.generate(
                 goal=goal,
                 rubric=rubric,
@@ -66,7 +66,7 @@ class SelfImprovingAgent(dspy.Module):
             ]
 
             # Accumulate across attempts (fed to generator next round)
-            prior_evidence = list(prior_evidence) + evidence
+            prior_evidence = prior_evidence + evidence
 
             raw_grade = self._grade(rubric=rubric, evidence=evidence)
             grade = self._coerce_grade(raw_grade)
@@ -126,8 +126,12 @@ class SelfImprovingAgent(dspy.Module):
         return GradeResult.model_validate(payload)
 
     def _passed(self, grade: GradeResult) -> bool:
-        if self.pass_threshold is not None and grade.score is not None:
-            return grade.passed and grade.score >= self.pass_threshold
+        if self.pass_threshold is not None:
+            return (
+                grade.passed
+                and grade.score is not None
+                and grade.score >= self.pass_threshold
+            )
         return grade.passed
 
     @staticmethod
@@ -159,9 +163,12 @@ class SelfImprovingAgent(dspy.Module):
             evidence=evidence,
             recalled_rules=recalled_rules,
         )
-        learned_rules: list[LearnedRule] = []
-        for item in raw.learned_rules or []:
-            lr = item if isinstance(item, LearnedRule) else LearnedRule.model_validate(item)
+        # Validate every rule BEFORE persisting any, so a malformed rule cannot
+        # leave memory in a partially-written state.
+        learned_rules = [
+            rule if isinstance(rule, LearnedRule) else LearnedRule.model_validate(rule)
+            for rule in list(raw.learned_rules or [])
+        ]
+        for lr in learned_rules:
             self.memory.remember(rule=lr.rule, evidence=lr.evidence)
-            learned_rules.append(lr)
         return learned_rules

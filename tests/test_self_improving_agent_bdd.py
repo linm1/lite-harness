@@ -296,3 +296,28 @@ def test_generator_sees_history_but_judge_sees_only_current_attempt(fake_memory,
     assert any("answer v1" in str(x) or "logs:" in str(x) for x in generate.calls[1]["evidence"])
     # judge sees ONLY the current attempt each time -> equal length both calls (no growing concatenation)
     assert len(grade.calls[0]["evidence"]) == len(grade.calls[1]["evidence"])
+    # Judge must see ONLY the current attempt, never accumulated history:
+    # the two judge calls must receive evidence of identical content shape (same answer + 2 experiment plans),
+    # NOT a growing concatenation. Assert the second judge call did not grow.
+    assert len(grade.calls[1]["evidence"]) == 3  # answer + plan A logs + plan B logs, current attempt only
+    assert grade.calls[1]["evidence"][0] == "answer v1"  # not prefixed by attempt-1 material
+
+
+# ---------------------------------------------------------------------------
+# pass_threshold strict mode: missing score must NOT count as passing
+# ---------------------------------------------------------------------------
+
+def test_pass_threshold_requires_a_score(fake_memory, fake_lab):
+    # threshold set, but judge returns passed=True with NO score -> must NOT pass
+    grade = SequentialGrade([
+        {"passed": True, "feedback": "no score given", "missing": [], "score": None},
+        {"passed": True, "feedback": "ok", "missing": [], "score": 0.9},
+    ])
+    agent = SelfImprovingAgent(memory=fake_memory, lab=fake_lab, judge_lm=None,
+                               max_steps=2, pass_threshold=0.8,
+                               generate=ScriptedGenerate(), grade=grade, distill=EmptyDistill())
+    result = agent(goal="g", rubric="r")
+    # first attempt (score None) rejected by threshold; second attempt (0.9>=0.8) passes
+    assert result.attempts == 2
+    assert result.grade.passed is True
+    assert result.grade.score == 0.9
