@@ -11,7 +11,7 @@ dependencies = [
 test = ["pytest>=8"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

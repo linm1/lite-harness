@@ -321,3 +321,15 @@ def test_pass_threshold_requires_a_score(fake_memory, fake_lab):
     assert result.attempts == 2
     assert result.grade.passed is True
     assert result.grade.score == 0.9
+
+
+# ---------------------------------------------------------------------------
+# Smoke test: default DSPy predictors are wired and callable (no LLM calls)
+# ---------------------------------------------------------------------------
+
+def test_public_constructor_can_be_used_with_real_dspy_predictors(fake_memory, fake_lab):
+    agent = SelfImprovingAgent(memory=fake_memory, lab=fake_lab, judge_lm=None, max_steps=1)
+    assert agent.max_steps == 1
+    assert callable(agent.generate)
+    assert callable(agent.grade)
+    assert callable(agent.distill)
