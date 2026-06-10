@@ -164,19 +164,6 @@ class TestDecodeJwtClaim:
         )
         assert result == "acc_abc123"
 
-    def test_base64url_padding_one_missing(self):
-        """Payload whose base64url representation needs 1 padding char."""
-        # Build a payload whose encoded length % 4 == 3 (needs 1 '=').
-        # We'll verify we get a valid decode by checking the claim.
-        payload = {"x": "y"}
-        token = _build_jwt(payload)
-        assert decode_jwt_claim(token, ["x"]) == "y"
-
-    def test_base64url_padding_two_missing(self):
-        """Payload whose base64url representation needs 2 padding chars."""
-        payload = {"key": "value_that_shifts_padding"}
-        token = _build_jwt(payload)
-        assert decode_jwt_claim(token, ["key"]) == "value_that_shifts_padding"
 
     def test_malformed_token_too_few_parts_returns_none(self):
         assert decode_jwt_claim("not.a.valid.jwt.thing", ["any"]) is None
@@ -207,3 +194,36 @@ class TestDecodeJwtClaim:
         payload = {"a": 1, "b": 2}
         token = _build_jwt(payload)
         assert decode_jwt_claim(token, []) == payload
+
+    # --- Fix #1: base64url validation (stray non-alphabet chars) ---
+
+    def test_stray_non_alphabet_char_in_payload_returns_none(self):
+        """eyJ4IjoieSJ9$ contains a $ which is not in the base64url alphabet.
+
+        Before the fix this silently decoded because urlsafe_b64decode ignores
+        non-alphabet characters.  After the fix it must return None.
+        """
+        assert decode_jwt_claim("hdr.eyJ4IjoieSJ9$.sig", ["x"]) is None
+
+    # --- Fix #2: padding residue coverage (deterministic residues) ---
+
+    def test_base64url_pad_residue_0(self):
+        """Payload whose base64url (no-pad) length % 4 == 0 — no padding needed."""
+        # {"k": "abc"} encodes to length 16, residue 0.
+        payload = {"k": "abc"}
+        token = _build_jwt(payload)
+        assert decode_jwt_claim(token, ["k"]) == "abc"
+
+    def test_base64url_pad_residue_2(self):
+        """Payload whose base64url (no-pad) length % 4 == 2 — 2 '=' chars added."""
+        # {"x": "y"} encodes to length 14, residue 2.
+        payload = {"x": "y"}
+        token = _build_jwt(payload)
+        assert decode_jwt_claim(token, ["x"]) == "y"
+
+    def test_base64url_pad_residue_3(self):
+        """Payload whose base64url (no-pad) length % 4 == 3 — 1 '=' char added."""
+        # {"k": "ab"} encodes to length 15, residue 3.
+        payload = {"k": "ab"}
+        token = _build_jwt(payload)
+        assert decode_jwt_claim(token, ["k"]) == "ab"

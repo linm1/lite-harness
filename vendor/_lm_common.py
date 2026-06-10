@@ -11,9 +11,11 @@ Contains utilities reused by all vendor LM adapter siblings
 """
 
 import base64
+import binascii
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -123,6 +125,9 @@ class _ChatResponse:
 # JWT helper
 # ---------------------------------------------------------------------------
 
+# Characters allowed in a base64url-encoded string (RFC 4648 §5).
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]*$")
+
 
 def decode_jwt_claim(token: str, path: List[str]) -> Any:
     """Base64url-decode the payload segment of *token* and walk *path*.
@@ -137,6 +142,7 @@ def decode_jwt_claim(token: str, path: List[str]) -> Any:
     Returns:
         The value at *path* inside the decoded payload, or ``None`` if:
         * the token is malformed (not three dot-separated segments),
+        * the payload segment contains characters outside the base64url alphabet,
         * the payload is not valid base64url or valid JSON,
         * any key in *path* is absent from the payload.
     """
@@ -145,13 +151,20 @@ def decode_jwt_claim(token: str, path: List[str]) -> Any:
         if len(parts) != 3:
             return None
         payload_b64 = parts[1]
+
+        # Reject any character outside the base64url alphabet (A-Za-z0-9-_)
+        # *before* decoding.  urlsafe_b64decode silently ignores stray chars,
+        # so this explicit guard is required.
+        if not _BASE64URL_RE.match(payload_b64):
+            return None
+
         # Add padding so that len is a multiple of 4.
-        padding = 4 - len(payload_b64) % 4
-        if padding != 4:
+        padding = -len(payload_b64) % 4
+        if padding:
             payload_b64 += "=" * padding
         payload_bytes = base64.urlsafe_b64decode(payload_b64)
         payload: Any = json.loads(payload_bytes)
-    except Exception:
+    except (ValueError, binascii.Error, json.JSONDecodeError, TypeError, KeyError):
         return None
 
     # Walk the path.
