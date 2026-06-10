@@ -34,16 +34,23 @@ from typing import Optional, Any, Dict, List, Tuple
 from datetime import datetime, timedelta
 from pathlib import Path
 import threading
-import hashlib
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 import dspy
 from dspy.clients.base_lm import BaseLM
 
+from vendor._lm_common import (
+    ResponseCache,
+    _ChatResponse,
+    _make_retry_session,
+)
+
 logger = logging.getLogger(__name__)
+
+# Back-compat aliases so existing code that imports the old names still works.
+CopilotLMCache = ResponseCache
+_CopilotResponse = _ChatResponse
 
 _GPT5_RE = re.compile(r"^gpt-5(?:[.\-o]|$)")
 
@@ -61,20 +68,6 @@ VS_CODE_HEADERS: Dict[str, str] = {
 def uses_max_completion_tokens(model: str) -> bool:
     """GPT-5 family rejects `max_tokens`; needs `max_completion_tokens`."""
     return bool(_GPT5_RE.match(model))
-
-
-def _make_retry_session() -> requests.Session:
-    """Create a requests.Session with automatic retry on transient errors."""
-    session = requests.Session()
-    retry = Retry(
-        total=3,
-        backoff_factor=1,
-        status_forcelist=[429, 500, 502, 503, 504],
-    )
-    adapter = HTTPAdapter(max_retries=retry)
-    session.mount("http://", adapter)
-    session.mount("https://", adapter)
-    return session
 
 
 class CopilotTokenManager:
@@ -300,63 +293,6 @@ class CopilotTokenManager:
         except OSError:
             pass
         self._token_cache = token_data
-
-
-class CopilotLMCache:
-    """Thread-safe in-memory response cache with TTL."""
-
-    def __init__(self, ttl_seconds: int = 3600):
-        self.ttl = ttl_seconds
-        self._cache: Dict[str, Tuple[Any, float]] = {}
-        self._lock = threading.Lock()
-
-    def get(self, key: str) -> Optional[Any]:
-        with self._lock:
-            entry = self._cache.get(key)
-            if entry is None:
-                return None
-            value, ts = entry
-            if time.time() - ts < self.ttl:
-                return value
-            del self._cache[key]
-        return None
-
-    def set(self, key: str, value: Any) -> None:
-        with self._lock:
-            self._cache[key] = (value, time.time())
-
-    def make_key(self, request_body: Dict[str, Any]) -> str:
-        content = json.dumps(request_body, sort_keys=True)
-        return hashlib.sha256(content.encode()).hexdigest()
-
-
-class _CopilotResponse:
-    """Attribute-access wrapper around a raw Copilot API response dict.
-
-    DSPy's ``BaseLM._process_completion`` uses attribute access
-    (``response.choices[i].message.content``) rather than dict-key access, so
-    we wrap the raw JSON dict returned by ``_make_request`` before handing it
-    to ``BaseLM.acall``.
-    """
-
-    class _Message:
-        def __init__(self, d: Dict[str, Any]) -> None:
-            self.content = d.get("content", "")
-            self.role = d.get("role", "assistant")
-            self.tool_calls = d.get("tool_calls")
-            self.reasoning_content = d.get("reasoning_content")
-
-    class _Choice:
-        def __init__(self, d: Dict[str, Any]) -> None:
-            self.message = _CopilotResponse._Message(d.get("message", {}))
-            self.logprobs = d.get("logprobs")
-            self.finish_reason = d.get("finish_reason")
-
-    def __init__(self, d: Dict[str, Any]) -> None:
-        self.choices = [_CopilotResponse._Choice(c) for c in d.get("choices", [])]
-        self.model = d.get("model", "")
-        self.usage = d.get("usage", {})  # kept as dict so dict() cast in BaseLM works
-        self._hidden_params: Dict[str, Any] = {}
 
 
 class CopilotLM(BaseLM):
