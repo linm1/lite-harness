@@ -41,15 +41,21 @@ from vendor._lm_common import _make_retry_session, decode_jwt_claim
 logger = logging.getLogger(__name__)
 
 # Loopback hosts accepted by CODEX_OAUTH_CALLBACK_HOST env override.
-_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# IPv6 ::1 is intentionally excluded: it produces an invalid redirect URI
+# (``http://::1:1455/...`` is broken IPv6 URL syntax) and the OAuth provider
+# only needs ``localhost`` registered anyway.
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 
 def _validate_callback_host(host: str) -> str:
     """Validate that *host* is a loopback address; raise ``ValueError`` if not.
 
-    Only ``127.0.0.1``, ``::1``, and ``localhost`` are accepted. Any other
-    value (including ``0.0.0.0`` or a LAN/public IP) is rejected to prevent
-    the OAuth callback server from binding on a non-loopback interface.
+    Only ``127.0.0.1`` and ``localhost`` are accepted.  ``::1`` is explicitly
+    rejected because an unbracketed IPv6 address in a redirect URI
+    (``http://::1:1455/...``) is invalid URL syntax and the server setup is
+    not IPv6-safe.  Any other value (including ``0.0.0.0`` or a LAN/public
+    IP) is also rejected to prevent the OAuth callback server from binding on
+    a non-loopback interface.
 
     Args:
         host: The host string to validate.
@@ -63,7 +69,8 @@ def _validate_callback_host(host: str) -> str:
     if host not in _ALLOWED_LOOPBACK_HOSTS:
         raise ValueError(
             f"CODEX_OAUTH_CALLBACK_HOST={host!r} is not a loopback address. "
-            "Only '127.0.0.1', '::1', and 'localhost' are permitted. "
+            "Only '127.0.0.1' and 'localhost' are permitted (IPv6 ::1 is "
+            "excluded — use 127.0.0.1 or localhost instead). "
             "Set CODEX_OAUTH_CALLBACK_HOST to one of those values (or leave "
             "it unset to use the default 127.0.0.1)."
         )
@@ -101,9 +108,10 @@ class CodexTokenManager:
 
     Security note: The localhost callback server *always* binds to
     ``127.0.0.1`` (never ``0.0.0.0``).  The ``CODEX_OAUTH_CALLBACK_HOST``
-    env override is validated at construction time — only ``127.0.0.1``,
-    ``::1``, and ``localhost`` are accepted; anything else raises
-    ``ValueError`` immediately (fail-closed).
+    env override is validated at construction time — only ``127.0.0.1``
+    and ``localhost`` are accepted (IPv6 ``::1`` is excluded due to broken
+    redirect URI syntax); anything else raises ``ValueError`` immediately
+    (fail-closed).
     """
 
     # -----------------------------------------------------------------------
@@ -145,7 +153,7 @@ class CodexTokenManager:
 
         Raises:
             ValueError: If ``CODEX_OAUTH_CALLBACK_HOST`` is set to a
-                        non-loopback address.
+                        non-loopback address or to the unsupported ``::1``.
         """
         self.config_dir = Path(config_dir or Path.home() / ".config" / "codex-dspy")
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -370,13 +378,18 @@ class CodexTokenManager:
             )
             return self._device_auth_flow()
 
+    # How long (seconds) the callback server waits for a valid OAuth callback.
+    _CALLBACK_TIMEOUT_SECONDS: int = 300
+
     def _browser_auth_flow(self) -> Dict[str, Any]:
         """Start the PKCE browser-based flow.
 
         1. Generate PKCE pair + state.
         2. Build authorize URL.
         3. Open browser.
-        4. Start a one-shot HTTP server on 127.0.0.1:_callback_port.
+        4. Start a bounded-loop HTTP server on ``_callback_host:_callback_port``
+           that handles requests until a valid ``/auth/callback`` arrives OR the
+           ``_CALLBACK_TIMEOUT_SECONDS`` deadline passes.
         5. Extract ?code= and validate ?state= from the callback.
         6. Exchange code for tokens.
 
@@ -384,12 +397,14 @@ class CodexTokenManager:
         matches the one we sent; a mismatch is treated as a possible CSRF
         attempt and the flow fails without exchanging the code.
 
-        Only requests whose path starts with ``/auth/callback`` are treated
-        as the OAuth callback; any other path (e.g. ``/favicon.ico``) gets a
-        404 and does not consume the single callback slot.
+        Only requests whose path is *exactly* ``/auth/callback`` are treated
+        as the OAuth callback.  Any other path (e.g. ``/favicon.ico``,
+        ``/auth/callback-evil``) gets a 404 and does NOT end the wait — the
+        loop continues until a valid callback or the deadline.
 
         ``server_close()`` is guaranteed to run in a ``finally`` block so
-        the ephemeral port is always released.
+        the ephemeral port is always released, even when the deadline expires
+        with no callback received.
 
         Returns:
             Raw token response dict.
@@ -403,6 +418,7 @@ class CodexTokenManager:
         url = self._build_authorize_url(challenge, state)
 
         received: Dict[str, Optional[str]] = {"code": None, "error": None}
+        done = threading.Event()
         server_ready = threading.Event()
 
         # Capture ``state`` in the closure so the handler can validate it.
@@ -412,13 +428,14 @@ class CodexTokenManager:
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
-                # Only handle the OAuth callback path; ignore everything else
-                # (e.g. /favicon.ico) so stray requests don't consume the slot.
-                if not parsed.path.startswith(callback_path):
+                # FIX B: exact path match — prefix match wrongly accepts
+                # paths like /auth/callback-evil.
+                if parsed.path != callback_path:
                     self.send_response(404)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
                     self.wfile.write(b"<html><body><p>Not found.</p></body></html>")
+                    # Do NOT set done — loop continues to wait for real callback.
                     return
 
                 qs = parse_qs(parsed.query)
@@ -434,6 +451,7 @@ class CodexTokenManager:
                         b"<html><body><p>Authentication failed: state mismatch. "
                         b"Possible CSRF attempt. You may close this window.</p></body></html>"
                     )
+                    done.set()
                     return
 
                 received["code"] = (qs.get("code") or [None])[0]
@@ -445,18 +463,30 @@ class CodexTokenManager:
                     b"<html><body><p>Authentication complete. "
                     b"You may close this window.</p></body></html>"
                 )
+                done.set()
 
             def log_message(self, fmt: str, *args: Any) -> None:  # noqa: N802
                 pass  # Suppress default access log output.
 
         # Bind to the configured host (always a loopback address).
         server = HTTPServer((self._callback_host, self._callback_port), _Handler)
+        # Use a short per-call timeout so handle_request() is non-blocking-ish;
+        # the loop checks the deadline after each call.
+        server.timeout = 1.0
 
         def _serve() -> None:
             server_ready.set()
+            deadline = time.time() + self._CALLBACK_TIMEOUT_SECONDS
             try:
-                server.handle_request()  # Process exactly one callback request.
+                # FIX C: loop until done or deadline — a stray request does NOT
+                # end the wait because the handler only sets done for a valid
+                # /auth/callback.  server.timeout ensures handle_request() yields
+                # periodically so the deadline check runs.
+                while not done.is_set() and time.time() < deadline:
+                    server.handle_request()
             finally:
+                # FIX C: server_close() ALWAYS runs here — even on deadline
+                # expiry — so the ephemeral port is always released.
                 server.server_close()
 
         thread = threading.Thread(target=_serve, daemon=True)
@@ -476,7 +506,7 @@ class CodexTokenManager:
         )
         webbrowser.open(url)
 
-        thread.join(timeout=300)  # 5-minute window.
+        thread.join(timeout=self._CALLBACK_TIMEOUT_SECONDS + 5)
 
         code = received.get("code")
         error = received.get("error")
@@ -611,36 +641,51 @@ class CodexTokenManager:
     def _save_token(self, token_data: Dict[str, Any]) -> None:
         """Persist *token_data* to disk with owner-only permissions (0o600).
 
-        On POSIX the file is created atomically with ``os.open(O_CREAT|O_TRUNC,
-        0o600)`` so there is no window where the file exists with permissive
-        permissions before ``chmod`` runs.  On Windows ``os.open`` mode bits
-        are ignored; the subsequent ``os.chmod`` call is kept as a best-effort
-        no-op and silently swallowed on failure.
+        FIX D — atomic write via sibling temp file + ``os.replace``:
+
+        1. Open a sibling temp file with ``os.open(O_WRONLY|O_CREAT|O_EXCL,
+           0o600)`` — this is an owner-only create with no permissive window.
+        2. Write the JSON to the temp file.
+        3. Call ``os.replace(tmp, token_file)`` for an atomic swap so readers
+           never see a half-written file.
+        4. On any error, attempt to clean up the temp file.
+
+        On POSIX, ``O_EXCL`` + ``0o600`` guarantees no world-readable window.
+        On Windows, ``os.open`` mode bits are ignored but ``os.replace`` is
+        still used (it is atomic on Windows too); the ``os.chmod`` no-op is
+        silently swallowed.
 
         Args:
             token_data: A normalized token dict (as returned by _prepare_token_data).
         """
-        token_path = str(self.token_file)
+        token_path = self.token_file
+        # Sibling temp file in the same directory ensures os.replace is on the
+        # same filesystem (required for atomic rename on POSIX).
+        tmp_path = token_path.parent / (token_path.name + ".tmp")
+        tmp_str = str(tmp_path)
         try:
-            # Atomic owner-only create on POSIX; Windows ignores the mode arg.
             fd = os.open(
-                token_path,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                tmp_str,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                 0o600,
             )
+            # os.fdopen takes ownership of fd; do not close fd separately.
             with os.fdopen(fd, "w") as fh:
                 json.dump(token_data, fh, indent=2)
-        except OSError:
-            # Fallback: plain open + chmod (e.g. on some Windows configurations
-            # where os.open behaves differently).
-            with open(self.token_file, "w") as fh:
-                json.dump(token_data, fh, indent=2)
+            os.replace(tmp_str, str(token_path))
+        except Exception:
+            # Clean up temp file on any failure so no orphan remains.
+            try:
+                os.unlink(tmp_str)
+            except OSError:
+                pass
+            raise
         try:
-            os.chmod(self.token_file, 0o600)
+            os.chmod(token_path, 0o600)
         except OSError:
             pass  # Windows; best-effort only.
         self._token_cache = token_data
-        logger.debug("Token persisted to %s", self.token_file)
+        logger.debug("Token persisted to %s", token_path)
 
     def _load_cached_token(self) -> Optional[Dict[str, Any]]:
         """Load the token from the in-memory cache or from disk.

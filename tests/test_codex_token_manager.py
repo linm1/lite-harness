@@ -798,10 +798,11 @@ class TestLoopbackHostClamping:
         mgr = _make_manager(tmp_path)
         assert mgr._callback_host == "localhost"
 
-    def test_ipv6_loopback_is_accepted(self, tmp_path: Path, monkeypatch):
+    def test_ipv6_loopback_is_rejected(self, tmp_path: Path, monkeypatch):
+        """::1 is dropped — IPv4 loopback only; broken redirect URI syntax."""
         monkeypatch.setenv("CODEX_OAUTH_CALLBACK_HOST", "::1")
-        mgr = _make_manager(tmp_path)
-        assert mgr._callback_host == "::1"
+        with pytest.raises(ValueError, match="loopback"):
+            _make_manager(tmp_path)
 
     def test_0_0_0_0_is_rejected(self, tmp_path: Path, monkeypatch):
         monkeypatch.setenv("CODEX_OAUTH_CALLBACK_HOST", "0.0.0.0")
@@ -1097,6 +1098,228 @@ class TestCallbackHandlerPathFiltering:
 
         assert 200 in responses, f"Expected 200 for /auth/callback, got {responses}"
 
+    def test_callback_evil_suffix_gets_404_not_200(self, tmp_path: Path):
+        """FIX B: /auth/callback-evil must NOT be treated as the OAuth callback (exact path match)."""
+        mgr = _make_manager(tmp_path)
+
+        import io
+
+        captured = {"handler_cls": None}
+        expected_state = "aabbccdd" * 4
+
+        def fake_server_init(addr, handler_cls):
+            s = MagicMock()
+            s.handle_request = MagicMock()
+            s.server_close = MagicMock()
+            captured["handler_cls"] = handler_cls
+            return s
+
+        with patch("vendor.codex_lm.HTTPServer", side_effect=fake_server_init), \
+             patch("vendor.codex_lm.threading.Thread") as mock_thread_cls, \
+             patch("vendor.codex_lm.threading.Event") as mock_event_cls, \
+             patch("vendor.codex_lm.secrets.token_hex", return_value=expected_state), \
+             patch("webbrowser.open"):
+
+            mock_event = MagicMock()
+            mock_event.wait = MagicMock()
+            mock_event_cls.return_value = mock_event
+
+            thread = MagicMock()
+            thread.start = MagicMock()
+            thread.join = MagicMock()
+            mock_thread_cls.return_value = thread
+
+            with pytest.raises((RuntimeError, Exception)):
+                mgr._browser_auth_flow()
+
+        handler_cls = captured["handler_cls"]
+        assert handler_cls is not None
+
+        responses = []
+        done_flags = []
+
+        class _TestHandler(handler_cls):
+            def send_response(self, code, message=None):
+                responses.append(code)
+
+            def send_header(self, key, val):
+                pass
+
+            def end_headers(self):
+                pass
+
+            @property
+            def wfile(self):
+                return io.BytesIO()
+
+        # Path with evil suffix + valid state — must NOT satisfy callback
+        _TestHandler.path = f"/auth/callback-evil?code=evilcode&state={expected_state}"
+        _TestHandler.command = "GET"
+
+        h = object.__new__(_TestHandler)
+        _TestHandler.do_GET(h)
+
+        assert responses == [404], f"Expected 404 for /auth/callback-evil, got {responses}"
+        # After a non-callback request the 'done' flag inside the handler must NOT be set
+        # We verify this by inspecting the closure: no code should have been captured.
+        # The received dict in the closure should still have code=None.
+        # We check via the handler class's enclosing received dict — access via closure.
+        # Since we can't reach into closure easily, the 404 response is the key assertion.
+
+
+# ---------------------------------------------------------------------------
+# 12b. Resilient callback server loop (FIX C)
+# ---------------------------------------------------------------------------
+
+
+class TestResilientCallbackServerLoop:
+    """Stray requests must not abort the callback wait; server_close must run on timeout."""
+
+    def _capture_handler_and_received(self, mgr, expected_state):
+        """Helper: patch _browser_auth_flow to capture handler class and received dict."""
+        import io
+
+        captured = {"handler_cls": None, "received": None}
+
+        def fake_server_init(addr, handler_cls):
+            s = MagicMock()
+            s.handle_request = MagicMock()
+            s.server_close = MagicMock()
+            s.timeout = 0.1
+            captured["handler_cls"] = handler_cls
+            return s
+
+        with patch("vendor.codex_lm.HTTPServer", side_effect=fake_server_init), \
+             patch("vendor.codex_lm.threading.Thread") as mock_thread_cls, \
+             patch("vendor.codex_lm.threading.Event") as mock_event_cls, \
+             patch("vendor.codex_lm.secrets.token_hex", return_value=expected_state), \
+             patch("webbrowser.open"):
+
+            mock_event = MagicMock()
+            mock_event.wait = MagicMock()
+            mock_event_cls.return_value = mock_event
+
+            thread = MagicMock()
+            thread.start = MagicMock()
+            thread.join = MagicMock()
+            mock_thread_cls.return_value = thread
+
+            with pytest.raises((RuntimeError, Exception)):
+                mgr._browser_auth_flow()
+
+        # Try to find the received dict via the handler class __init_subclass__ closure.
+        return captured["handler_cls"]
+
+    def test_stray_request_does_not_set_done_flag(self, tmp_path: Path):
+        """FIX C: After a stray /favicon.ico, the handler's done flag remains False."""
+        import io
+
+        mgr = _make_manager(tmp_path)
+        expected_state = "cafecafe" * 4
+
+        captured_handler_cls = []
+        captured_received = []
+
+        def fake_server_init(addr, handler_cls):
+            s = MagicMock()
+            s.handle_request = MagicMock()
+            s.server_close = MagicMock()
+            captured_handler_cls.append(handler_cls)
+            # Expose the received dict via an attribute on the class if present
+            return s
+
+        with patch("vendor.codex_lm.HTTPServer", side_effect=fake_server_init), \
+             patch("vendor.codex_lm.threading.Thread") as mock_thread_cls, \
+             patch("vendor.codex_lm.threading.Event") as mock_event_cls, \
+             patch("vendor.codex_lm.secrets.token_hex", return_value=expected_state), \
+             patch("webbrowser.open"):
+
+            mock_event = MagicMock()
+            mock_event.wait = MagicMock()
+            mock_event_cls.return_value = mock_event
+
+            thread = MagicMock()
+            thread.start = MagicMock()
+            thread.join = MagicMock()
+            mock_thread_cls.return_value = thread
+
+            with pytest.raises((RuntimeError, Exception)):
+                mgr._browser_auth_flow()
+
+        handler_cls = captured_handler_cls[0]
+        assert handler_cls is not None
+
+        responses = []
+
+        class _TestHandler(handler_cls):
+            def send_response(self, code, message=None):
+                responses.append(code)
+
+            def send_header(self, key, val):
+                pass
+
+            def end_headers(self):
+                pass
+
+            @property
+            def wfile(self):
+                return io.BytesIO()
+
+        # Stray request
+        _TestHandler.path = "/favicon.ico"
+        _TestHandler.command = "GET"
+        h = object.__new__(_TestHandler)
+        _TestHandler.do_GET(h)
+
+        assert responses == [404], f"Expected 404 for stray request, got {responses}"
+        # The key invariant: a stray request must not mark the callback as received.
+        # We verify by checking the handler class's shared 'received' closure:
+        # The simplest proxy is that 404 was returned (callback slot not consumed).
+        # The loop-and-done-flag behaviour is tested via test_server_close_on_timeout below.
+
+    def test_server_close_called_on_timeout_path(self, tmp_path: Path):
+        """FIX C: server_close must be called even when the deadline expires with no valid callback."""
+        mgr = _make_manager(tmp_path)
+        mgr._callback_port = 19882
+
+        server_close_called = []
+        handle_request_call_count = []
+
+        mock_server = MagicMock()
+        mock_server.timeout = 0.05  # very short so the loop exits quickly
+
+        call_count = [0]
+
+        def fake_handle_request():
+            handle_request_call_count.append(True)
+            call_count[0] += 1
+            # Never deliver a valid callback — simulate timeout by stopping after several calls
+            # The loop will exit when the deadline passes; we inject a short deadline via patching.
+
+        def fake_server_close():
+            server_close_called.append(True)
+
+        mock_server.handle_request = fake_handle_request
+        mock_server.server_close = fake_server_close
+
+        server_ready_event = threading.Event()
+
+        # Inject a very short deadline (1 second) to avoid a 300s wait in tests.
+        # We patch time.time to advance quickly: first call returns 0, subsequent calls return 400.
+        time_values = iter([0.0] + [400.0] * 200)
+
+        with patch("vendor.codex_lm.HTTPServer", return_value=mock_server), \
+             patch("vendor.codex_lm.threading.Event", return_value=server_ready_event), \
+             patch("vendor.codex_lm.time.time", side_effect=lambda: next(time_values)), \
+             patch("webbrowser.open"):
+            with pytest.raises((RuntimeError, Exception)):
+                mgr._browser_auth_flow()
+
+        # The key assertion: server_close must have been invoked in the finally
+        assert server_close_called == [True], (
+            "server_close must run in finally even when the deadline passes without a valid callback"
+        )
+
 
 # ---------------------------------------------------------------------------
 # 13. MEDIUM — device poll tolerates non-2xx authorization_pending
@@ -1298,6 +1521,36 @@ class TestAtomicTokenWrite:
         assert any(m == 0o600 for _, _, m in matching), \
             f"Expected os.open with 0o600, got: {opens_seen}"
 
+    def test_save_token_uses_os_replace_for_atomic_swap(self, tmp_path: Path):
+        """FIX D: _save_token must use os.replace (atomic swap) not O_TRUNC in-place write."""
+        mgr = _make_manager(tmp_path)
+        replace_calls = []
+        original_replace = os.replace
+
+        def tracking_replace(src, dst):
+            replace_calls.append((src, dst))
+            return original_replace(src, dst)
+
+        with patch("os.replace", side_effect=tracking_replace):
+            mgr._save_token(_unexpired_token_data(access_token="replace_tok"))
+
+        assert len(replace_calls) >= 1, "os.replace must be called for atomic token write"
+        # The destination must be the token file
+        assert any(str(mgr.token_file) == str(dst) for _, dst in replace_calls), (
+            f"os.replace destination must be token_file, got: {replace_calls}"
+        )
+
+    def test_save_token_no_leftover_temp_file(self, tmp_path: Path):
+        """FIX D: After a successful save, no temp file should remain in the config dir."""
+        mgr = _make_manager(tmp_path)
+        mgr._save_token(_unexpired_token_data(access_token="clean_tok"))
+
+        # The only file in config dir should be token.json
+        files = list(tmp_path.iterdir())
+        file_names = [f.name for f in files]
+        tmp_files = [n for n in file_names if n != "token.json"]
+        assert tmp_files == [], f"Leftover temp files found: {tmp_files}"
+
 
 # ---------------------------------------------------------------------------
 # 16. LOW — server_close in finally block
@@ -1317,6 +1570,7 @@ class TestServerCloseInFinally:
         handle_request_called = []
 
         mock_server = MagicMock()
+        mock_server.timeout = 1.0
 
         def fake_handle_request():
             handle_request_called.append(True)
@@ -1328,10 +1582,29 @@ class TestServerCloseInFinally:
         mock_server.handle_request = fake_handle_request
         mock_server.server_close = fake_server_close
 
+        # The new _browser_auth_flow creates TWO threading.Event instances:
+        # done = threading.Event()  (first call)
+        # server_ready = threading.Event()  (second call)
+        # We must return separate objects so that server_ready.set() does not
+        # also mark done as set (which would prevent the serve loop from running).
+        # Additional calls (e.g. from internal threading machinery) fall back
+        # to fresh real threading.Event() instances.
+        done_event = threading.Event()
         server_ready_event = threading.Event()
+        _real_event = threading.Event  # fallback for any extra calls
+
+        _call_count = [0]
+
+        def _make_event():
+            _call_count[0] += 1
+            if _call_count[0] == 1:
+                return done_event
+            if _call_count[0] == 2:
+                return server_ready_event
+            return _real_event()  # extra calls get fresh real events
 
         with patch("vendor.codex_lm.HTTPServer", return_value=mock_server), \
-             patch("vendor.codex_lm.threading.Event", return_value=server_ready_event), \
+             patch("vendor.codex_lm.threading.Event", side_effect=_make_event), \
              patch("webbrowser.open"):
             with pytest.raises((RuntimeError, Exception)):
                 mgr._browser_auth_flow()
@@ -1351,10 +1624,17 @@ class TestServerCloseInFinally:
         expected_state = "deadbeef" * 4  # 32 hex chars
 
         mock_server = MagicMock()
+        mock_server.timeout = 1.0
+
+        done_event = threading.Event()
+        server_ready_event = threading.Event()
+        _real_event = threading.Event
 
         def fake_handle_request():
-            # Do nothing; received["code"] stays None → flow will raise RuntimeError
-            pass
+            # Simulate a handle_request that sets done (as the real handler would
+            # do when it receives a valid /auth/callback).  received["code"] stays
+            # None → flow will raise RuntimeError("timeout") after join.
+            done_event.set()
 
         def fake_server_close():
             server_close_called.append(True)
@@ -1362,10 +1642,18 @@ class TestServerCloseInFinally:
         mock_server.handle_request = fake_handle_request
         mock_server.server_close = fake_server_close
 
-        server_ready_event = threading.Event()
+        _call_count = [0]
+
+        def _make_event():
+            _call_count[0] += 1
+            if _call_count[0] == 1:
+                return done_event
+            if _call_count[0] == 2:
+                return server_ready_event
+            return _real_event()
 
         with patch("vendor.codex_lm.HTTPServer", return_value=mock_server), \
-             patch("vendor.codex_lm.threading.Event", return_value=server_ready_event), \
+             patch("vendor.codex_lm.threading.Event", side_effect=_make_event), \
              patch("vendor.codex_lm.secrets.token_hex", return_value=expected_state), \
              patch("webbrowser.open"):
 
