@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import secrets
+import tempfile
 import threading
 import time
 import webbrowser
@@ -82,10 +83,13 @@ def _redirect_uri_host(callback_host: str) -> str:
 
     When *callback_host* is ``127.0.0.1`` (the default bind address), the
     redirect_uri must use ``localhost`` for OAuth-provider compatibility.
-    ``localhost`` and ``::1`` are passed through unchanged.
+    ``localhost`` is passed through unchanged.  Only ``127.0.0.1`` and
+    ``localhost`` are valid inputs; ``::1`` is rejected at construction time
+    by :func:`_validate_callback_host`.
 
     Args:
-        callback_host: The validated loopback host string.
+        callback_host: The validated loopback host string (``127.0.0.1`` or
+            ``localhost``).
 
     Returns:
         ``"localhost"`` for ``127.0.0.1``; the input value otherwise.
@@ -641,40 +645,45 @@ class CodexTokenManager:
     def _save_token(self, token_data: Dict[str, Any]) -> None:
         """Persist *token_data* to disk with owner-only permissions (0o600).
 
-        FIX D — atomic write via sibling temp file + ``os.replace``:
+        Atomic write via a **unique** sibling temp file + ``os.replace``:
 
-        1. Open a sibling temp file with ``os.open(O_WRONLY|O_CREAT|O_EXCL,
-           0o600)`` — this is an owner-only create with no permissive window.
-        2. Write the JSON to the temp file.
-        3. Call ``os.replace(tmp, token_file)`` for an atomic swap so readers
-           never see a half-written file.
-        4. On any error, attempt to clean up the temp file.
+        1. ``tempfile.mkstemp(prefix=…, suffix=".tmp", dir=…)`` creates an
+           owner-only (0o600) temp file with a **unique name** in the same
+           directory as the token file.  Because each call gets a distinct
+           path, two concurrent writers never race on the same temp file, and
+           a stranded orphan from a previous crash cannot block future saves
+           (there is no fixed-name ``O_EXCL`` deadlock).
+        2. Write JSON via ``os.fdopen(fd, "w")`` (takes ownership of *fd*).
+        3. ``os.replace(unique_tmp, token_file)`` — atomic swap; readers never
+           see a half-written file.
+        4. On any error, best-effort unlink **only this call's own** unique
+           temp path; a failure there is swallowed so the original exception
+           propagates cleanly.
 
-        On POSIX, ``O_EXCL`` + ``0o600`` guarantees no world-readable window.
-        On Windows, ``os.open`` mode bits are ignored but ``os.replace`` is
-        still used (it is atomic on Windows too); the ``os.chmod`` no-op is
-        silently swallowed.
+        On POSIX ``mkstemp`` already creates the file 0o600; the trailing
+        ``os.chmod`` is belt-and-suspenders for filesystems that ignore umask.
+        On Windows ``os.chmod`` mode bits are silently ignored.
 
         Args:
-            token_data: A normalized token dict (as returned by _prepare_token_data).
+            token_data: A normalized token dict (as returned by
+                _prepare_token_data).
         """
         token_path = self.token_file
-        # Sibling temp file in the same directory ensures os.replace is on the
-        # same filesystem (required for atomic rename on POSIX).
-        tmp_path = token_path.parent / (token_path.name + ".tmp")
-        tmp_str = str(tmp_path)
+        # mkstemp creates a unique file in the same directory (same filesystem)
+        # so os.replace is guaranteed to be an atomic rename on POSIX.
+        fd, tmp_str = tempfile.mkstemp(
+            prefix=token_path.name + ".",
+            suffix=".tmp",
+            dir=str(token_path.parent),
+        )
         try:
-            fd = os.open(
-                tmp_str,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                0o600,
-            )
             # os.fdopen takes ownership of fd; do not close fd separately.
             with os.fdopen(fd, "w") as fh:
                 json.dump(token_data, fh, indent=2)
             os.replace(tmp_str, str(token_path))
         except Exception:
-            # Clean up temp file on any failure so no orphan remains.
+            # Best-effort cleanup of THIS call's unique temp — never touches
+            # any other writer's temp file.
             try:
                 os.unlink(tmp_str)
             except OSError:

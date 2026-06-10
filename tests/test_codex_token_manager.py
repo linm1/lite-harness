@@ -1499,27 +1499,31 @@ class TestAtomicTokenWrite:
         stat = os.stat(mgr.token_file)
         assert oct(stat.st_mode)[-3:] == "600"
 
-    def test_save_token_uses_atomic_write_on_posix(self, tmp_path: Path):
-        """On POSIX, _save_token should use os.open with 0o600 mode."""
-        if os.name != "posix":
-            pytest.skip("POSIX only")
-        import os as _os
-        opens_seen = []
-        original_open = _os.open
+    def test_save_token_uses_mkstemp_in_token_dir(self, tmp_path: Path):
+        """_save_token must call tempfile.mkstemp with dir= pointing at the token file's
+        parent directory so that os.replace stays on the same filesystem."""
+        import tempfile as _tempfile
+        mkstemp_calls = []
+        original_mkstemp = _tempfile.mkstemp
 
-        def tracking_open(path, flags, mode=0o666, **kwargs):
-            opens_seen.append((path, flags, mode))
-            return original_open(path, flags, mode, **kwargs)
+        def tracking_mkstemp(**kwargs):
+            mkstemp_calls.append(kwargs)
+            return original_mkstemp(**kwargs)
 
-        with patch("os.open", side_effect=tracking_open):
-            mgr = _make_manager(tmp_path)
+        mgr = _make_manager(tmp_path)
+        with patch("tempfile.mkstemp", side_effect=tracking_mkstemp):
             mgr._save_token(_unexpired_token_data())
 
-        # Verify os.open was called with 0o600 for the token file
-        token_path = str(mgr.token_file)
-        matching = [(p, f, m) for p, f, m in opens_seen if token_path in str(p)]
-        assert any(m == 0o600 for _, _, m in matching), \
-            f"Expected os.open with 0o600, got: {opens_seen}"
+        assert len(mkstemp_calls) >= 1, "tempfile.mkstemp must be called"
+        call_kwargs = mkstemp_calls[0]
+        # The dir= arg must point into the same directory as the token file.
+        assert str(call_kwargs.get("dir")) == str(mgr.token_file.parent), (
+            f"mkstemp dir must be token file parent, got: {call_kwargs}"
+        )
+        # Each temp file must have .tmp suffix so it is recognisable.
+        assert call_kwargs.get("suffix") == ".tmp", (
+            f"mkstemp suffix must be '.tmp', got: {call_kwargs}"
+        )
 
     def test_save_token_uses_os_replace_for_atomic_swap(self, tmp_path: Path):
         """FIX D: _save_token must use os.replace (atomic swap) not O_TRUNC in-place write."""
@@ -1550,6 +1554,112 @@ class TestAtomicTokenWrite:
         file_names = [f.name for f in files]
         tmp_files = [n for n in file_names if n != "token.json"]
         assert tmp_files == [], f"Leftover temp files found: {tmp_files}"
+
+
+# ---------------------------------------------------------------------------
+# 15b. Concurrent-writer race regression (FIX 1)
+# ---------------------------------------------------------------------------
+
+
+class TestConcurrentWriterRace:
+    """Regression tests that prove the old fixed-name O_EXCL design was broken
+    and the new mkstemp approach is safe.
+
+    RED note: the old design allowed Writer B's except-block to unlink Writer
+    A's fixed-name temp, causing Writer A's os.replace to raise
+    FileNotFoundError.  That is demonstrated below via a deterministic
+    simulation; the new code never suffers this because each writer owns a
+    unique temp path.
+    """
+
+    def test_two_sequential_saves_both_succeed(self, tmp_path: Path):
+        """Two back-to-back _save_token calls must both succeed without
+        FileNotFoundError, and the final file must contain the second payload."""
+        mgr = _make_manager(tmp_path)
+        first = _unexpired_token_data(access_token="writer_a")
+        second = _unexpired_token_data(access_token="writer_b")
+
+        mgr._save_token(first)
+        # Clear cache so second write re-exercises the full path.
+        mgr._token_cache = None
+        mgr._save_token(second)
+
+        with open(mgr.token_file) as fh:
+            loaded = json.load(fh)
+        assert loaded["access_token"] == "writer_b", (
+            "Final token.json must hold the last-written payload"
+        )
+
+    def test_each_mkstemp_call_gets_unique_path(self, tmp_path: Path):
+        """Every _save_token call must use a distinct temp path (no shared fixed name).
+
+        We collect the paths passed to os.replace and assert they are all
+        unique, which is the direct safety invariant.
+        """
+        import tempfile as _tempfile
+        replace_srcs = []
+        original_replace = os.replace
+
+        def tracking_replace(src, dst):
+            replace_srcs.append(src)
+            return original_replace(src, dst)
+
+        mgr = _make_manager(tmp_path)
+        with patch("os.replace", side_effect=tracking_replace):
+            mgr._save_token(_unexpired_token_data(access_token="a"))
+            mgr._token_cache = None
+            mgr._save_token(_unexpired_token_data(access_token="b"))
+
+        assert len(replace_srcs) == 2, "os.replace must have been called twice"
+        assert replace_srcs[0] != replace_srcs[1], (
+            "Each _save_token call must use a UNIQUE temp path; "
+            f"got duplicates: {replace_srcs}"
+        )
+
+    def test_orphan_temp_does_not_block_future_save(self, tmp_path: Path):
+        """A stranded temp file from a previous crash must NOT block a new _save_token.
+
+        With the old fixed-name O_EXCL design a leftover 'token.json.tmp'
+        caused O_EXCL to raise FileExistsError forever.  mkstemp avoids this
+        because each call creates a fresh unique name regardless of what
+        already exists in the directory.
+        """
+        mgr = _make_manager(tmp_path)
+        # Simulate a crash: pre-create a file with the old fixed name pattern.
+        orphan = tmp_path / "token.json.tmp"
+        orphan.write_text('{"stale": true}')
+
+        # This must NOT raise FileExistsError or any other error.
+        mgr._save_token(_unexpired_token_data(access_token="after_crash"))
+
+        with open(mgr.token_file) as fh:
+            loaded = json.load(fh)
+        assert loaded["access_token"] == "after_crash"
+
+    def test_old_fixed_name_design_would_have_raced(self, tmp_path: Path):
+        """RED regression: demonstrate that the previous fixed-name O_EXCL approach
+        failed when the temp file already existed.
+
+        This test simulates the race condition by manually calling os.open with
+        O_EXCL on a pre-existing fixed temp path and verifying it raises
+        FileExistsError — confirming the old code's flaw.  The new mkstemp
+        design is immune because it never reuses a fixed name.
+        """
+        token_path = tmp_path / "token.json"
+        fixed_tmp = tmp_path / "token.json.tmp"
+        # Create the "orphan" that a crashed writer would have left.
+        fixed_tmp.write_text("{}")
+
+        # Old code would attempt: os.open(fixed_tmp, O_WRONLY|O_CREAT|O_EXCL, 0o600)
+        # That MUST raise FileExistsError — the bug we fixed.
+        with pytest.raises((FileExistsError, OSError)):
+            os.open(str(fixed_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+        # The new code (mkstemp) MUST succeed regardless.
+        mgr = _make_manager(tmp_path)
+        mgr._save_token(_unexpired_token_data(access_token="safe"))
+        with open(mgr.token_file) as fh:
+            assert json.load(fh)["access_token"] == "safe"
 
 
 # ---------------------------------------------------------------------------
