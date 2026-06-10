@@ -1,0 +1,774 @@
+"""Tests for CodexLM in vendor.codex_lm.
+
+TDD: these tests were written BEFORE the CodexLM implementation and confirmed RED
+before CodexLM was added.
+
+All HTTP/SSE interactions are fully mocked — no live network calls.
+"""
+
+import asyncio
+import copy
+import json
+import threading
+from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+import pytest
+
+from vendor.codex_lm import CodexTokenManager, CodexLM
+from vendor._lm_common import _ChatResponse
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_token_manager(
+    token: str = "fake_access_token",
+    account_id: Optional[str] = "acct_test123",
+) -> MagicMock:
+    """Return a mock CodexTokenManager."""
+    mgr = MagicMock(spec=CodexTokenManager)
+    mgr.get_token.return_value = token
+    mgr.get_account_id.return_value = account_id
+    mgr.ORIGINATOR = "pi"
+    return mgr
+
+
+def _make_lm(
+    model: str = "o4-mini",
+    token_manager: Optional[MagicMock] = None,
+    cache_ttl: int = 3600,
+    temperature: float = 0.7,
+    max_tokens: int = 2048,
+    top_p: float = 1.0,
+) -> CodexLM:
+    """Return a CodexLM with a mocked token manager."""
+    tm = token_manager or _make_mock_token_manager()
+    return CodexLM(
+        model=model,
+        cache_ttl=cache_ttl,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        top_p=top_p,
+        token_manager=tm,
+    )
+
+
+def _build_sse_text(events: List[Dict[str, Any]]) -> str:
+    """Build a raw SSE text string from a list of {event_type, data} dicts."""
+    lines = []
+    for ev in events:
+        lines.append(f"event: {ev['type']}")
+        lines.append(f"data: {json.dumps(ev['data'])}")
+        lines.append("")  # blank line = event separator
+    return "\n".join(lines)
+
+
+def _sse_lines(events: List[Dict[str, Any]]) -> List[str]:
+    """Return SSE as a list of lines (as iter_lines would yield)."""
+    text = _build_sse_text(events)
+    return [line for line in text.splitlines()]
+
+
+def _make_sse_response(events: List[Dict[str, Any]]) -> MagicMock:
+    """Mock requests.Response that streams the given SSE events via iter_lines()."""
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.raise_for_status = MagicMock()
+    resp.iter_lines.return_value = iter(_sse_lines(events))
+    return resp
+
+
+def _typical_sse_events(
+    deltas: List[str] = ("Hel", "lo", " world"),
+    input_tokens: int = 5,
+    output_tokens: int = 3,
+) -> List[Dict[str, Any]]:
+    """Return a canonical SSE event sequence for testing."""
+    events = [{"type": "response.created", "data": {"id": "resp_1"}}]
+    for delta in deltas:
+        events.append({
+            "type": "response.output_text.delta",
+            "data": {"delta": delta, "item_id": "item_1"},
+        })
+    events.append({
+        "type": "response.completed",
+        "data": {
+            "response": {
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                }
+            }
+        },
+    })
+    return events
+
+
+# ---------------------------------------------------------------------------
+# 1. _build_request
+# ---------------------------------------------------------------------------
+
+
+class TestBuildRequest:
+    def test_system_message_becomes_instructions(self):
+        lm = _make_lm()
+        body = lm._build_request(
+            [{"role": "system", "content": "You are X"}, {"role": "user", "content": "hi"}]
+        )
+        assert body["instructions"] == "You are X"
+
+    def test_non_system_message_becomes_input(self):
+        lm = _make_lm()
+        body = lm._build_request(
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+        )
+        assert body["input"] == [
+            {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ]
+
+    def test_multiple_system_messages_joined_with_newline(self):
+        lm = _make_lm()
+        body = lm._build_request([
+            {"role": "system", "content": "First instruction"},
+            {"role": "system", "content": "Second instruction"},
+            {"role": "user", "content": "hello"},
+        ])
+        assert body["instructions"] == "First instruction\nSecond instruction"
+
+    def test_no_system_message_instructions_empty_string(self):
+        lm = _make_lm()
+        body = lm._build_request([{"role": "user", "content": "hello"}])
+        assert body["instructions"] == ""
+
+    def test_store_is_false(self):
+        lm = _make_lm()
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert body["store"] is False
+
+    def test_stream_is_true(self):
+        lm = _make_lm()
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert body["stream"] is True
+
+    def test_model_is_set(self):
+        lm = _make_lm(model="o3")
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert body["model"] == "o3"
+
+    def test_temperature_defaults_to_self(self):
+        lm = _make_lm(temperature=0.5)
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert body["temperature"] == 0.5
+
+    def test_temperature_overridable_via_kwargs(self):
+        lm = _make_lm(temperature=0.5)
+        body = lm._build_request([{"role": "user", "content": "hi"}], temperature=0.9)
+        assert body["temperature"] == 0.9
+
+    def test_top_p_defaults_to_self(self):
+        lm = _make_lm(top_p=0.8)
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert body["top_p"] == 0.8
+
+    def test_top_p_overridable_via_kwargs(self):
+        lm = _make_lm(top_p=0.8)
+        body = lm._build_request([{"role": "user", "content": "hi"}], top_p=0.3)
+        assert body["top_p"] == 0.3
+
+    def test_uses_max_output_tokens_not_max_tokens(self):
+        lm = _make_lm(max_tokens=1024)
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert "max_output_tokens" in body
+        assert "max_tokens" not in body
+        assert "max_completion_tokens" not in body
+        assert body["max_output_tokens"] == 1024
+
+    def test_max_output_tokens_overridable_via_kwargs(self):
+        lm = _make_lm(max_tokens=1024)
+        body = lm._build_request([{"role": "user", "content": "hi"}], max_tokens=512)
+        assert body["max_output_tokens"] == 512
+
+    def test_assistant_message_also_mapped_to_input_text(self):
+        """Assistant turns in input are also mapped to input_text for simplicity."""
+        lm = _make_lm()
+        body = lm._build_request([
+            {"role": "user", "content": "ping"},
+            {"role": "assistant", "content": "pong"},
+            {"role": "user", "content": "ping2"},
+        ])
+        assert len(body["input"]) == 3
+        for item in body["input"]:
+            assert item["content"] == [{"type": "input_text", "text": item["content"][0]["text"]}]
+
+    def test_content_already_list_passed_through(self):
+        """If message content is already a list, pass it through unchanged."""
+        lm = _make_lm()
+        content_list = [{"type": "input_text", "text": "prebuilt"}]
+        body = lm._build_request([{"role": "user", "content": content_list}])
+        assert body["input"][0]["content"] == content_list
+
+
+# ---------------------------------------------------------------------------
+# 2. _parse_sse_stream
+# ---------------------------------------------------------------------------
+
+
+class TestParseSseStream:
+    def test_delta_events_concatenated(self):
+        lm = _make_lm()
+        events = _typical_sse_events(deltas=["Hel", "lo", " world"])
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "Hello world"
+
+    def test_usage_extracted_from_completed_event(self):
+        lm = _make_lm()
+        events = _typical_sse_events(input_tokens=5, output_tokens=3)
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["usage"] == {"prompt_tokens": 5, "completion_tokens": 3}
+
+    def test_finish_reason_is_stop(self):
+        lm = _make_lm()
+        events = _typical_sse_events()
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_model_is_set_in_result(self):
+        lm = _make_lm(model="o4-mini")
+        events = _typical_sse_events()
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["model"] == "o4-mini"
+
+    def test_response_done_terminates_and_returns_text(self):
+        """A stream ending with response.done finalizes with accumulated text."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "partial"}},
+            {"type": "response.done", "data": {}},
+        ]
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "partial"
+
+    def test_response_incomplete_terminates_and_returns_text(self):
+        """A stream ending with response.incomplete finalizes with accumulated text."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "partial2"}},
+            {"type": "response.incomplete", "data": {}},
+        ]
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "partial2"
+
+    def test_no_usage_defaults_to_zeros(self):
+        """A stream with no usage data defaults to zeros."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "text"}},
+            {"type": "response.completed", "data": {}},  # no usage field
+        ]
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+
+    def test_non_delta_events_ignored(self):
+        """Events like response.created are silently ignored."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.created", "data": {"id": "resp_1"}},
+            {"type": "response.output_text.delta", "data": {"delta": "hello"}},
+            {"type": "response.output_item.added", "data": {"something": "else"}},
+            {"type": "response.completed", "data": {}},
+        ]
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["message"]["content"] == "hello"
+
+    def test_result_has_choices_list(self):
+        lm = _make_lm()
+        events = _typical_sse_events()
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert "choices" in result
+        assert len(result["choices"]) == 1
+        assert result["choices"][0]["message"]["role"] == "assistant"
+
+    def test_usage_nested_in_response_completed_response_key(self):
+        """Usage comes from response.completed event's data.response.usage."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "xyz"}},
+            {
+                "type": "response.completed",
+                "data": {
+                    "response": {
+                        "usage": {"input_tokens": 10, "output_tokens": 7}
+                    }
+                },
+            },
+        ]
+        lines = _sse_lines(events)
+        result = lm._parse_sse_stream(lines)
+        assert result["usage"] == {"prompt_tokens": 10, "completion_tokens": 7}
+
+    def test_empty_stream_returns_empty_content(self):
+        """An empty stream returns empty content without error."""
+        lm = _make_lm()
+        result = lm._parse_sse_stream([])
+        assert result["choices"][0]["message"]["content"] == ""
+        assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0}
+
+
+# ---------------------------------------------------------------------------
+# 3. forward
+# ---------------------------------------------------------------------------
+
+
+class TestForward:
+    def _make_lm_with_mock_request(self, raw_response: Dict[str, Any]) -> CodexLM:
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value=raw_response)
+        return lm
+
+    def _typical_raw_response(self, content: str = "Hello world") -> Dict[str, Any]:
+        return {
+            "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        }
+
+    def test_forward_prompt_returns_chat_response(self):
+        raw = self._typical_raw_response("Hello world")
+        lm = self._make_lm_with_mock_request(raw)
+        resp = lm.forward(prompt="hi")
+        assert isinstance(resp, _ChatResponse)
+        assert resp.choices[0].message.content == "Hello world"
+
+    def test_forward_messages_returns_chat_response(self):
+        raw = self._typical_raw_response("Hello world")
+        lm = self._make_lm_with_mock_request(raw)
+        resp = lm.forward(messages=[{"role": "user", "content": "hi"}])
+        assert isinstance(resp, _ChatResponse)
+        assert resp.choices[0].message.content == "Hello world"
+
+    def test_usage_counters_incremented(self):
+        raw = self._typical_raw_response()
+        lm = self._make_lm_with_mock_request(raw)
+        lm.forward(prompt="hi")
+        usage = lm.get_usage()
+        assert usage["requests"] == 1
+        assert usage["input_tokens"] == 5
+        assert usage["output_tokens"] == 3
+
+    def test_usage_counters_accumulate_across_calls(self):
+        raw = self._typical_raw_response()
+        lm = self._make_lm_with_mock_request(raw)
+        lm.forward(prompt="hi")
+        lm.forward(prompt="hi2")
+        usage = lm.get_usage()
+        assert usage["requests"] == 2
+        assert usage["input_tokens"] == 10
+        assert usage["output_tokens"] == 6
+
+    def test_forward_does_not_call_self_call(self):
+        """Ensure forward does NOT call self.__call__ (infinite recursion guard)."""
+        raw = self._typical_raw_response()
+        lm = self._make_lm_with_mock_request(raw)
+        lm.__call__ = MagicMock(side_effect=RuntimeError("should not call __call__"))
+        # forward must not raise
+        lm.forward(prompt="hi")
+
+    def test_make_request_called_with_built_request_body(self):
+        raw = self._typical_raw_response()
+        lm = self._make_lm_with_mock_request(raw)
+        lm.forward(messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "hello"}])
+        lm._make_request.assert_called_once()
+        body = lm._make_request.call_args[0][0]
+        assert body["instructions"] == "sys"
+        assert body["input"][0]["role"] == "user"
+
+    def test_headers_include_authorization(self):
+        """_make_request must be called with correct headers via the POST."""
+        tm = _make_mock_token_manager(token="mytoken123", account_id="acct_456")
+        lm = _make_lm(token_manager=tm)
+
+        captured_headers = {}
+
+        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+            captured_headers.update(headers or {})
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.iter_lines.return_value = iter(_sse_lines(_typical_sse_events()))
+            return resp
+
+        lm._http = MagicMock()
+        lm._http.post.side_effect = fake_post
+
+        lm.forward(prompt="hello")
+
+        assert captured_headers.get("Authorization") == "Bearer mytoken123"
+        assert captured_headers.get("chatgpt-account-id") == "acct_456"
+        assert captured_headers.get("originator") == "pi"
+        assert captured_headers.get("OpenAI-Beta") == "responses=experimental"
+        assert captured_headers.get("accept") == "text/event-stream"
+
+    def test_forward_passes_timeout(self):
+        """Every HTTP POST must include an explicit timeout."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        captured_kwargs = {}
+
+        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+            captured_kwargs["timeout"] = timeout
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status = MagicMock()
+            resp.iter_lines.return_value = iter(_sse_lines(_typical_sse_events()))
+            return resp
+
+        lm._http = MagicMock()
+        lm._http.post.side_effect = fake_post
+
+        lm.forward(prompt="hello")
+
+        assert "timeout" in captured_kwargs
+        assert captured_kwargs["timeout"] is not None
+        assert captured_kwargs["timeout"] > 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Cache
+# ---------------------------------------------------------------------------
+
+
+class TestForwardCaching:
+    def test_second_identical_call_returns_cache_hit(self):
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "cached"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        })
+
+        lm.forward(prompt="test prompt")
+        resp2 = lm.forward(prompt="test prompt")
+
+        # _make_request must have been called only once
+        assert lm._make_request.call_count == 1
+        assert getattr(resp2, "cache_hit", False) is True
+
+    def test_different_prompts_call_make_request_twice(self):
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "resp"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        })
+
+        lm.forward(prompt="prompt A")
+        lm.forward(prompt="prompt B")
+
+        assert lm._make_request.call_count == 2
+
+    def test_cache_hit_does_not_increment_usage(self):
+        """Cache hits should NOT count against usage (since no actual LM call was made)."""
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        })
+
+        lm.forward(prompt="same prompt")  # first call — increments
+        lm.forward(prompt="same prompt")  # cache hit — must NOT increment
+
+        usage = lm.get_usage()
+        assert usage["requests"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. 401 handling
+# ---------------------------------------------------------------------------
+
+
+class TestForward401Handling:
+    def test_401_triggers_force_refresh_and_retries(self):
+        """A 401 on first POST must force-refresh the token and retry."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        # First call returns 401, second returns success
+        success_events = _typical_sse_events(deltas=["ok"])
+        call_count = [0]
+
+        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+            call_count[0] += 1
+            resp = MagicMock()
+            if call_count[0] == 1:
+                resp.status_code = 401
+                resp.raise_for_status = MagicMock()
+            else:
+                resp.status_code = 200
+                resp.raise_for_status = MagicMock()
+                resp.iter_lines.return_value = iter(_sse_lines(success_events))
+            return resp
+
+        lm._http = MagicMock()
+        lm._http.post.side_effect = fake_post
+
+        result = lm.forward(prompt="hello")
+
+        # Token manager must have been called with force_refresh=True on retry
+        assert tm.get_token.call_count >= 2
+        force_calls = [c for c in tm.get_token.call_args_list if c.kwargs.get("force_refresh")]
+        assert len(force_calls) >= 1
+
+        assert result.choices[0].message.content == "ok"
+
+    def test_persistent_401_raises(self):
+        """If all attempts return 401, a RuntimeError must be raised."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        def fake_post(url, json=None, headers=None, stream=None, timeout=None):
+            resp = MagicMock()
+            resp.status_code = 401
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        lm._http = MagicMock()
+        lm._http.post.side_effect = fake_post
+
+        with pytest.raises(RuntimeError):
+            lm.forward(prompt="hello")
+
+
+# ---------------------------------------------------------------------------
+# 6. aforward
+# ---------------------------------------------------------------------------
+
+
+class TestAforward:
+    def test_aforward_returns_same_content_as_forward(self):
+        lm = _make_lm()
+        raw = {
+            "choices": [{"message": {"role": "assistant", "content": "async result"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        }
+        lm._make_request = MagicMock(return_value=raw)
+
+        result = asyncio.get_event_loop().run_until_complete(lm.aforward(prompt="hi"))
+        assert result.choices[0].message.content == "async result"
+
+    def test_aforward_cache_hit_sets_cache_hit_flag(self):
+        """Second async call to same prompt gets cache_hit=True."""
+        lm = _make_lm()
+        raw = {
+            "choices": [{"message": {"role": "assistant", "content": "cached async"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+        lm._make_request = MagicMock(return_value=raw)
+
+        async def _run():
+            await lm.aforward(prompt="async cache test")
+            resp2 = await lm.aforward(prompt="async cache test")
+            return resp2
+
+        resp2 = asyncio.get_event_loop().run_until_complete(_run())
+        assert lm._make_request.call_count == 1
+        assert getattr(resp2, "cache_hit", False) is True
+
+    def test_aforward_increments_usage_on_miss(self):
+        lm = _make_lm()
+        raw = {
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+        lm._make_request = MagicMock(return_value=raw)
+
+        asyncio.get_event_loop().run_until_complete(lm.aforward(prompt="unique async prompt 1234"))
+        usage = lm.get_usage()
+        assert usage["input_tokens"] == 4
+        assert usage["output_tokens"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 7. __deepcopy__
+# ---------------------------------------------------------------------------
+
+
+class TestDeepcopy:
+    def test_deepcopy_shares_same_token_manager(self):
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+        lm_copy = copy.deepcopy(lm)
+        assert lm_copy.token_manager is tm
+
+    def test_deepcopy_produces_equal_config(self):
+        tm = _make_mock_token_manager()
+        lm = _make_lm(model="o3", temperature=0.3, max_tokens=512, top_p=0.9, token_manager=tm)
+        lm_copy = copy.deepcopy(lm)
+        assert lm_copy.model == "o3"
+        assert lm_copy.temperature == 0.3
+        assert lm_copy.max_tokens == 512
+        assert lm_copy.top_p == 0.9
+
+    def test_deepcopy_is_separate_instance(self):
+        lm = _make_lm()
+        lm_copy = copy.deepcopy(lm)
+        assert lm_copy is not lm
+
+    def test_deepcopy_memo_populated(self):
+        """memo[id(original)] must point to the new instance (DSPy convention)."""
+        lm = _make_lm()
+        memo: Dict[int, Any] = {}
+        lm_copy = lm.__deepcopy__(memo)
+        assert memo[id(lm)] is lm_copy
+
+    def test_deepcopy_has_independent_usage_counters(self):
+        """Deepcopy's usage counters start fresh and don't affect original."""
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+        })
+        lm.forward(prompt="hello")
+
+        lm_copy = copy.deepcopy(lm)
+        assert lm_copy.get_usage()["requests"] == 0
+        assert lm.get_usage()["requests"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. get_usage / reset_usage
+# ---------------------------------------------------------------------------
+
+
+class TestUsageTracking:
+    def test_get_usage_initial_state(self):
+        lm = _make_lm()
+        usage = lm.get_usage()
+        assert usage == {"requests": 0, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+    def test_reset_usage_zeroes_counters(self):
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 7, "completion_tokens": 4},
+        })
+        lm.forward(prompt="hello")
+        lm.reset_usage()
+        usage = lm.get_usage()
+        assert usage["requests"] == 0
+        assert usage["input_tokens"] == 0
+        assert usage["output_tokens"] == 0
+        assert usage["total_tokens"] == 0
+
+    def test_total_tokens_is_sum(self):
+        lm = _make_lm()
+        lm._make_request = MagicMock(return_value={
+            "choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "stop"}],
+            "model": "o4-mini",
+            "usage": {"prompt_tokens": 7, "completion_tokens": 4},
+        })
+        lm.forward(prompt="hello")
+        usage = lm.get_usage()
+        assert usage["total_tokens"] == 11
+
+    def test_usage_thread_safe(self):
+        """Concurrent forwards must not corrupt the counters."""
+        lm = _make_lm()
+        call_count = [0]
+        lock = threading.Lock()
+
+        def fake_make_request(body):
+            with lock:
+                call_count[0] += 1
+                n = call_count[0]
+            return {
+                "choices": [{"message": {"role": "assistant", "content": f"r{n}"}, "finish_reason": "stop"}],
+                "model": "o4-mini",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            }
+
+        lm._make_request = fake_make_request
+
+        threads = [
+            threading.Thread(target=lm.forward, kwargs={"prompt": f"unique prompt {i}"})
+            for i in range(10)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        usage = lm.get_usage()
+        assert usage["requests"] == 10
+        assert usage["input_tokens"] == 10
+        assert usage["output_tokens"] == 10
+
+
+# ---------------------------------------------------------------------------
+# 9. Integration: _make_request drives SSE parsing
+# ---------------------------------------------------------------------------
+
+
+class TestMakeRequest:
+    def test_make_request_parses_sse_and_returns_dict(self):
+        """_make_request must feed SSE stream to _parse_sse_stream and return raw dict."""
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        events = _typical_sse_events(deltas=["foo", " bar"], input_tokens=8, output_tokens=4)
+        mock_resp = _make_sse_response(events)
+        lm._http = MagicMock()
+        lm._http.post.return_value = mock_resp
+
+        result = lm._make_request(lm._build_request([{"role": "user", "content": "test"}]))
+
+        assert result["choices"][0]["message"]["content"] == "foo bar"
+        assert result["usage"]["prompt_tokens"] == 8
+        assert result["usage"]["completion_tokens"] == 4
+
+    def test_make_request_posts_to_correct_url(self):
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        events = _typical_sse_events()
+        mock_resp = _make_sse_response(events)
+        lm._http = MagicMock()
+        lm._http.post.return_value = mock_resp
+
+        lm._make_request(lm._build_request([{"role": "user", "content": "hi"}]))
+
+        call_url = lm._http.post.call_args[0][0]
+        assert call_url == "https://chatgpt.com/backend-api/codex/responses"
+
+    def test_make_request_passes_stream_true_to_requests(self):
+        tm = _make_mock_token_manager()
+        lm = _make_lm(token_manager=tm)
+
+        events = _typical_sse_events()
+        mock_resp = _make_sse_response(events)
+        lm._http = MagicMock()
+        lm._http.post.return_value = mock_resp
+
+        lm._make_request(lm._build_request([{"role": "user", "content": "hi"}]))
+
+        call_kwargs = lm._http.post.call_args[1]
+        assert call_kwargs.get("stream") is True

@@ -1,6 +1,6 @@
-# vendor/codex_lm.py — ChatGPT/Codex DSPy BaseLM adapter (Phase 2: token manager only).
-# CodexLM (BaseLM inference class) is Phase 3 and is NOT implemented here.
-"""CodexTokenManager — PKCE / device-flow OAuth for the ChatGPT-Codex path.
+# vendor/codex_lm.py — ChatGPT/Codex DSPy BaseLM adapter.
+# Phase 2: CodexTokenManager.  Phase 3: CodexLM (BaseLM inference class).
+"""CodexTokenManager and CodexLM — PKCE / device-flow OAuth and DSPy BaseLM for the ChatGPT-Codex path.
 
 Manages the two-step token lifecycle:
 
@@ -37,7 +37,17 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-from vendor._lm_common import _make_retry_session, decode_jwt_claim
+import asyncio
+
+import dspy
+from dspy.clients.base_lm import BaseLM
+
+from vendor._lm_common import (
+    ResponseCache,
+    _ChatResponse,
+    _make_retry_session,
+    decode_jwt_claim,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -756,3 +766,400 @@ class CodexTokenManager:
                 self._token_expires_at = time.time() + 3600
         else:
             self._token_expires_at = time.time() + 3600
+
+
+# ---------------------------------------------------------------------------
+# CodexLM — DSPy BaseLM backed by the OpenAI Responses API (SSE streaming)
+# ---------------------------------------------------------------------------
+
+# SSE event types that signal end-of-stream.
+_SSE_TERMINAL_EVENTS = frozenset(
+    {"response.completed", "response.done", "response.incomplete"}
+)
+
+
+class CodexLM(BaseLM):
+    """DSPy BaseLM implementation backed by the ChatGPT/Codex Responses API.
+
+    Authenticates via ``CodexTokenManager`` (PKCE/device-flow OAuth) and
+    communicates with the OpenAI Responses API endpoint over SSE.
+
+    Usage::
+
+        from vendor.codex_lm import CodexLM
+        import dspy
+
+        lm = CodexLM(model="o4-mini")
+        dspy.configure(lm=lm)
+
+        predict = dspy.Predict("question -> answer")
+        print(predict(question="What is 2+2?").answer)
+
+    The first run triggers the PKCE browser auth flow; subsequent runs reuse
+    the token cached at ``~/.config/codex-dspy/token.json``.
+    """
+
+    RESPONSES_ENDPOINT: str = "https://chatgpt.com/backend-api/codex/responses"
+    REQUEST_TIMEOUT: int = 120
+
+    def __init__(
+        self,
+        model: str = "o4-mini",
+        cache_ttl: int = 3600,
+        temperature: float = 0.7,
+        max_tokens: int = 2048,
+        top_p: float = 1.0,
+        token_manager: Optional["CodexTokenManager"] = None,
+    ) -> None:
+        """
+        Args:
+            model: Codex / OpenAI model name (e.g. ``"o4-mini"``, ``"o3"``).
+            cache_ttl: Response cache TTL in seconds. Set to 0 to disable.
+            temperature: Sampling temperature (0.0–2.0).
+            max_tokens: Maximum output tokens (maps to ``max_output_tokens``).
+            top_p: Nucleus sampling parameter.
+            token_manager: Optional custom token manager (default: new instance).
+        """
+        super().__init__(model=model)
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.top_p = top_p
+        self.token_manager = token_manager or CodexTokenManager()
+        self.cache = ResponseCache(ttl_seconds=cache_ttl)
+        self._http = _make_retry_session()
+        self._metrics_lock = threading.Lock()
+        self.request_count: int = 0
+        self.total_input_tokens: int = 0
+        self.total_output_tokens: int = 0
+        logger.info("Initialized CodexLM with model=%s", model)
+
+    # ------------------------------------------------------------------
+    # DSPy BaseLM interface: forward / aforward
+    # ------------------------------------------------------------------
+
+    def forward(
+        self,
+        prompt: Optional[str] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> _ChatResponse:
+        """Synchronous forward pass — returns a ``_ChatResponse``.
+
+        This method must NOT call ``self.__call__()`` to avoid infinite
+        recursion through the inherited ``BaseLM.__call__`` machinery.
+        """
+        if messages is None:
+            messages = [{"role": "user", "content": prompt}] if prompt else []
+
+        request_body = self._build_request(messages, **kwargs)
+        cache_key = self.cache.make_key(request_body)
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            logger.debug("Cache hit (sync)")
+            resp = _ChatResponse(cached)
+            resp.cache_hit = True
+            return resp
+
+        raw = self._make_request(request_body)
+
+        usage = raw.get("usage", {})
+        with self._metrics_lock:
+            self.request_count += 1
+            self.total_input_tokens += usage.get("prompt_tokens", 0)
+            self.total_output_tokens += usage.get("completion_tokens", 0)
+
+        self.cache.set(cache_key, raw)
+        return _ChatResponse(raw)
+
+    async def aforward(
+        self,
+        prompt: Optional[str] = None,
+        messages: Optional[List[Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> _ChatResponse:
+        """Async forward pass — offloads the blocking SSE call to a thread."""
+        if messages is None:
+            messages = [{"role": "user", "content": prompt}] if prompt else []
+
+        request_body = self._build_request(messages, **kwargs)
+        cache_key = self.cache.make_key(request_body)
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            logger.debug("Cache hit (async)")
+            resp = _ChatResponse(cached)
+            resp.cache_hit = True
+            return resp
+
+        def _run(body: Dict[str, Any]) -> Dict[str, Any]:
+            with _make_retry_session() as per_call_session:
+                return self._make_request(body, session=per_call_session)
+
+        raw = await asyncio.to_thread(_run, request_body)
+
+        usage = raw.get("usage", {})
+        with self._metrics_lock:
+            self.request_count += 1
+            self.total_input_tokens += usage.get("prompt_tokens", 0)
+            self.total_output_tokens += usage.get("completion_tokens", 0)
+
+        self.cache.set(cache_key, raw)
+        return _ChatResponse(raw)
+
+    def __deepcopy__(self, memo: dict) -> "CodexLM":
+        """Return a fresh CodexLM sharing the same token manager.
+
+        ``copy.deepcopy`` cannot pickle ``threading.Lock`` objects held by
+        this class.  We override it to rebuild a clean instance that reuses
+        the same ``token_manager`` so all copies share one auth state.
+        """
+        new = CodexLM(
+            model=self.model,
+            cache_ttl=self.cache.ttl,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            top_p=self.top_p,
+            token_manager=self.token_manager,
+        )
+        memo[id(self)] = new
+        return new
+
+    # ------------------------------------------------------------------
+    # Usage tracking
+    # ------------------------------------------------------------------
+
+    def get_usage(self) -> Dict[str, int]:
+        """Return cumulative token usage since construction or last reset_usage()."""
+        with self._metrics_lock:
+            return {
+                "requests": self.request_count,
+                "input_tokens": self.total_input_tokens,
+                "output_tokens": self.total_output_tokens,
+                "total_tokens": self.total_input_tokens + self.total_output_tokens,
+            }
+
+    def reset_usage(self) -> None:
+        """Reset all usage counters to zero."""
+        with self._metrics_lock:
+            self.request_count = 0
+            self.total_input_tokens = 0
+            self.total_output_tokens = 0
+
+    # ------------------------------------------------------------------
+    # Request building
+    # ------------------------------------------------------------------
+
+    def _build_request(
+        self,
+        messages: List[Dict[str, Any]],
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Build an OpenAI Responses API request body from *messages*.
+
+        System messages are concatenated (newline-joined) into the
+        ``instructions`` field; all other messages become the ``input`` array.
+        Each non-system message content is wrapped as
+        ``[{"type": "input_text", "text": ...}]`` unless it is already a list.
+
+        Args:
+            messages: List of ``{"role": ..., "content": ...}`` dicts.
+            **kwargs: Per-call overrides for ``temperature``, ``top_p``,
+                      and ``max_tokens``.
+
+        Returns:
+            A Responses-API-shaped request body dict.
+        """
+        system_parts: List[str] = []
+        input_items: List[Dict[str, Any]] = []
+
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "system":
+                if isinstance(content, str):
+                    system_parts.append(content)
+                # If content is a list, join text parts for system prompt.
+                elif isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            system_parts.append(part.get("text", ""))
+            else:
+                # Non-system messages go into input.
+                if isinstance(content, list):
+                    wrapped_content = content  # already structured; pass through
+                else:
+                    wrapped_content = [{"type": "input_text", "text": content}]
+                input_items.append({"role": role, "content": wrapped_content})
+
+        return {
+            "model": self.model,
+            "store": False,
+            "stream": True,
+            "instructions": "\n".join(system_parts),
+            "input": input_items,
+            "temperature": kwargs.get("temperature", self.temperature),
+            "top_p": kwargs.get("top_p", self.top_p),
+            "max_output_tokens": kwargs.get("max_tokens", self.max_tokens),
+        }
+
+    # ------------------------------------------------------------------
+    # SSE parsing (pure; no I/O)
+    # ------------------------------------------------------------------
+
+    def _parse_sse_stream(self, lines: List[str]) -> Dict[str, Any]:
+        """Parse an SSE event stream into an OpenAI-compatible response dict.
+
+        Accumulates text from ``response.output_text.delta`` events and
+        finalizes on any terminal event (``response.completed``,
+        ``response.done``, ``response.incomplete``).
+
+        Usage is extracted from the ``response.completed`` event's
+        ``data.response.usage`` key when present.
+
+        Args:
+            lines: List of raw SSE lines as returned by
+                ``requests.Response.iter_lines()``.
+
+        Returns:
+            A raw dict shaped for ``_ChatResponse``::
+
+                {
+                    "choices": [{"message": {"role": "assistant", "content": ...},
+                                 "finish_reason": "stop"}],
+                    "model": self.model,
+                    "usage": {"prompt_tokens": int, "completion_tokens": int},
+                }
+        """
+        accumulated_text = ""
+        usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        current_event_type: Optional[str] = None
+
+        for line in lines:
+            # Decode bytes if needed (iter_lines can yield bytes on some platforms).
+            if isinstance(line, bytes):
+                line = line.decode("utf-8", errors="replace")
+
+            line = line.rstrip("\r")
+
+            if line.startswith("event:"):
+                current_event_type = line[len("event:"):].strip()
+
+            elif line.startswith("data:"):
+                data_str = line[len("data:"):].strip()
+                if not data_str:
+                    continue
+                try:
+                    data = json.loads(data_str)
+                except json.JSONDecodeError:
+                    logger.debug("SSE: non-JSON data line skipped: %r", data_str[:80])
+                    continue
+
+                if current_event_type == "response.output_text.delta":
+                    delta = data.get("delta", "")
+                    if isinstance(delta, str):
+                        accumulated_text += delta
+
+                elif current_event_type in _SSE_TERMINAL_EVENTS:
+                    # Extract usage from completed event if available.
+                    response_obj = data.get("response", {}) or {}
+                    raw_usage = response_obj.get("usage", {}) or {}
+                    if raw_usage:
+                        usage = {
+                            "prompt_tokens": int(raw_usage.get("input_tokens", 0)),
+                            "completion_tokens": int(raw_usage.get("output_tokens", 0)),
+                        }
+                    # Terminal event — stop processing further lines.
+                    break
+
+            elif line == "":
+                # Blank line = event separator; reset current event type.
+                current_event_type = None
+
+        return {
+            "choices": [
+                {
+                    "message": {"role": "assistant", "content": accumulated_text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "model": self.model,
+            "usage": usage,
+        }
+
+    # ------------------------------------------------------------------
+    # HTTP transport
+    # ------------------------------------------------------------------
+
+    def _build_headers(self, token: str) -> Dict[str, str]:
+        """Build the request headers required by the Codex Responses endpoint."""
+        account_id = self.token_manager.get_account_id()
+        headers: Dict[str, str] = {
+            "Authorization": f"Bearer {token}",
+            "originator": CodexTokenManager.ORIGINATOR,
+            "OpenAI-Beta": "responses=experimental",
+            "accept": "text/event-stream",
+            "content-type": "application/json",
+        }
+        if account_id:
+            headers["chatgpt-account-id"] = account_id
+        return headers
+
+    def _make_request(
+        self,
+        request_body: Dict[str, Any],
+        session: Optional[requests.Session] = None,
+    ) -> Dict[str, Any]:
+        """POST to the Codex Responses endpoint, stream SSE, and parse.
+
+        On HTTP 401 the token is force-refreshed and the request retried up to
+        3 attempts total.  On persistent failure a ``RuntimeError`` is raised.
+
+        Args:
+            request_body: The JSON body to POST (as built by ``_build_request``).
+            session: Optional per-call session (used by ``aforward`` to avoid
+                     concurrent access to the shared ``self._http`` session).
+
+        Returns:
+            A raw response dict shaped for ``_ChatResponse``.
+        """
+        http = session if session is not None else self._http
+        token = self.token_manager.get_token()
+
+        for attempt in range(3):
+            headers = self._build_headers(token)
+            try:
+                response = http.post(
+                    self.RESPONSES_ENDPOINT,
+                    json=request_body,
+                    headers=headers,
+                    stream=True,
+                    timeout=self.REQUEST_TIMEOUT,
+                )
+
+                if response.status_code == 401:
+                    logger.warning(
+                        "Access token rejected (401) — refreshing (attempt %d/3)", attempt + 1
+                    )
+                    token = self.token_manager.get_token(force_refresh=True)
+                    continue
+
+                response.raise_for_status()
+                lines = list(response.iter_lines())
+                return self._parse_sse_stream(lines)
+
+            except requests.exceptions.Timeout:
+                if attempt < 2:
+                    wait = 2 ** attempt
+                    logger.warning("Request timed out — retrying in %ds", wait)
+                    time.sleep(wait)
+                else:
+                    raise
+
+            except requests.exceptions.RequestException as exc:
+                if attempt < 2:
+                    wait = 2 ** attempt
+                    logger.warning("Request failed: %s — retrying in %ds", exc, wait)
+                    time.sleep(wait)
+                else:
+                    raise
+
+        raise RuntimeError("Codex Responses API request failed after 3 attempts")
