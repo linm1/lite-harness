@@ -39,7 +39,7 @@ class FakeCodexLM:
         ),
         (
             "codex",
-            ["gpt-5.3-codex-spark", "gpt-5.3-codex-spark"],
+            ["gpt-5.4", "gpt-5.4"],
         ),
     ],
 )
@@ -51,6 +51,9 @@ def test_build_agent_uses_correct_provider_models(
     FakeCodexLM.instances = []
     configured: dict = {}
 
+    # Isolate from an ambient CODEX_MODEL override so the default-model
+    # contract is exercised deterministically.
+    monkeypatch.delenv("CODEX_MODEL", raising=False)
     monkeypatch.setattr(demo, "CopilotLM", FakeCopilotLM)
     monkeypatch.setattr(demo, "CodexLM", FakeCodexLM)
     monkeypatch.setattr(demo.dspy, "configure", lambda **kwargs: configured.update(kwargs))

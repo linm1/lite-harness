@@ -6,11 +6,25 @@ verifier is genuinely separate from the generator (not self-critique).
 Run from the repo root:
   python examples/self_improving_agent_demo.py [--provider {copilot,codex}]
 
-First run triggers the provider's device/browser auth flow.
+Auth:
+  * ``--provider codex`` uses your ChatGPT/Codex subscription via OAuth.  If
+    you are already logged in with the Codex CLI, the existing token at
+    ``~/.codex/auth.json`` (``$CODEX_HOME/auth.json``) is reused automatically —
+    no browser login is required.  Otherwise the first run triggers the
+    PKCE browser (or headless device) auth flow.
+  * ``--provider copilot`` (default) uses GitHub Copilot models.
+
+Env overrides (codex):
+  * ``CODEX_MODEL``  — model name (default ``gpt-5.4``; codex-only names such
+    as ``gpt-5.3-codex-spark`` are NOT served for ChatGPT accounts).
+  * ``CODEX_SEND_SAMPLING_PARAMS=1`` — include temperature/top_p/max_output_tokens
+    (the ChatGPT-account Codex endpoint rejects these, so they are omitted by
+    default).
 """
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -61,11 +75,19 @@ def build_agent(provider: str = "copilot") -> SelfImprovingAgent:
         A configured :class:`SelfImprovingAgent` instance.
     """
     if provider == "codex":
-        # Primary generator and independent judge are DIFFERENT Codex models.
-        # Note: if only one Codex model name is available both can share the
-        # same string while still being independent instances.
-        primary_lm = CodexLM(model="gpt-5.3-codex-spark", temperature=0.2)
-        judge_lm = CodexLM(model="gpt-5.3-codex-spark", temperature=0.0)
+        # ChatGPT-subscription Codex (OAuth).  Auth is reused from the Codex
+        # CLI login (``~/.codex/auth.json``) when present, so no fresh browser
+        # flow is required on first run.
+        #
+        # Model default is ``gpt-5.4`` — a model the ChatGPT-account Codex
+        # Responses endpoint actually serves (codex-only model names such as
+        # ``gpt-5.3-codex-spark`` are rejected for ChatGPT accounts).  Override
+        # with CODEX_MODEL.  Primary generator and independent judge are
+        # separate instances; if only one model name is available both share
+        # the same string while remaining independent instances.
+        codex_model = os.environ.get("CODEX_MODEL", "gpt-5.4")
+        primary_lm = CodexLM(model=codex_model, temperature=0.2)
+        judge_lm = CodexLM(model=codex_model, temperature=0.0)
     elif provider == "copilot":
         # Primary generator and independent judge are DIFFERENT Copilot models.
         # Model strings intentionally match the tests/test_demo_models.py contract:

@@ -175,27 +175,45 @@ class TestBuildRequest:
         body = lm._build_request([{"role": "user", "content": "hi"}])
         assert body["model"] == "o3"
 
-    def test_temperature_defaults_to_self(self):
+    def test_sampling_params_omitted_by_default(self, monkeypatch):
+        """The ChatGPT-account Codex endpoint rejects temperature/top_p/
+        max_output_tokens with HTTP 400, so they are omitted unless explicitly
+        opted in via CODEX_SEND_SAMPLING_PARAMS=1."""
+        monkeypatch.delenv("CODEX_SEND_SAMPLING_PARAMS", raising=False)
+        lm = _make_lm(temperature=0.5, top_p=0.8, max_tokens=1024)
+        body = lm._build_request([{"role": "user", "content": "hi"}])
+        assert "temperature" not in body
+        assert "top_p" not in body
+        assert "max_output_tokens" not in body
+        assert "max_tokens" not in body
+        assert "max_completion_tokens" not in body
+
+    def test_temperature_defaults_to_self_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(temperature=0.5)
         body = lm._build_request([{"role": "user", "content": "hi"}])
         assert body["temperature"] == 0.5
 
-    def test_temperature_overridable_via_kwargs(self):
+    def test_temperature_overridable_via_kwargs_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(temperature=0.5)
         body = lm._build_request([{"role": "user", "content": "hi"}], temperature=0.9)
         assert body["temperature"] == 0.9
 
-    def test_top_p_defaults_to_self(self):
+    def test_top_p_defaults_to_self_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(top_p=0.8)
         body = lm._build_request([{"role": "user", "content": "hi"}])
         assert body["top_p"] == 0.8
 
-    def test_top_p_overridable_via_kwargs(self):
+    def test_top_p_overridable_via_kwargs_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(top_p=0.8)
         body = lm._build_request([{"role": "user", "content": "hi"}], top_p=0.3)
         assert body["top_p"] == 0.3
 
-    def test_uses_max_output_tokens_not_max_tokens(self):
+    def test_uses_max_output_tokens_not_max_tokens_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(max_tokens=1024)
         body = lm._build_request([{"role": "user", "content": "hi"}])
         assert "max_output_tokens" in body
@@ -203,7 +221,8 @@ class TestBuildRequest:
         assert "max_completion_tokens" not in body
         assert body["max_output_tokens"] == 1024
 
-    def test_max_output_tokens_overridable_via_kwargs(self):
+    def test_max_output_tokens_overridable_via_kwargs_when_opted_in(self, monkeypatch):
+        monkeypatch.setenv("CODEX_SEND_SAMPLING_PARAMS", "1")
         lm = _make_lm(max_tokens=1024)
         body = lm._build_request([{"role": "user", "content": "hi"}], max_tokens=512)
         assert body["max_output_tokens"] == 512

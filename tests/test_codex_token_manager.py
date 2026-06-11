@@ -39,6 +39,16 @@ def _build_jwt(payload: dict) -> str:
     return f"{_b64(header)}.{_b64(payload)}."
 
 
+@pytest.fixture(autouse=True)
+def _isolate_cli_auth(tmp_path_factory, monkeypatch):
+    """Point CODEX_HOME at an empty dir so the Codex CLI auth-file bootstrap
+    (``$CODEX_HOME/auth.json``) never picks up a real developer login during
+    these tests.  Without this, get_token() flows could read the machine's
+    actual ``~/.codex/auth.json`` and change outcomes."""
+    empty = tmp_path_factory.mktemp("codex_home_isolated")
+    monkeypatch.setenv("CODEX_HOME", str(empty))
+
+
 def _make_manager(tmp_path: Path) -> CodexTokenManager:
     """Return a CodexTokenManager using a temp config directory."""
     return CodexTokenManager(config_dir=str(tmp_path))
@@ -1812,3 +1822,121 @@ class TestDeviceFlowPendingToSuccess:
             result = mgr._device_auth_flow()
 
         assert result["access_token"] == "final_tok"
+
+
+# ---------------------------------------------------------------------------
+# 9. Codex CLI auth-file bootstrap (~/.codex/auth.json reuse)
+# ---------------------------------------------------------------------------
+
+
+def _write_cli_auth(
+    codex_home: Path,
+    *,
+    access_token: str,
+    refresh_token: str = "rt.cli.refresh",
+    auth_mode: str = "chatgpt",
+    account_id: str = "acct-123",
+) -> Path:
+    """Write a Codex-CLI-shaped auth.json under *codex_home* and return its path."""
+    codex_home.mkdir(parents=True, exist_ok=True)
+    path = codex_home / "auth.json"
+    path.write_text(
+        json.dumps(
+            {
+                "auth_mode": auth_mode,
+                "OPENAI_API_KEY": None,
+                "tokens": {
+                    "id_token": "id.tok",
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "account_id": account_id,
+                },
+                "last_refresh": datetime.now().isoformat() + "Z",
+            }
+        )
+    )
+    return path
+
+
+class TestCliAuthBootstrap:
+    """get_token() should reuse the Codex CLI login when our own cache is empty."""
+
+    def test_bootstrap_returns_none_when_file_absent(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "nonexistent_home"))
+        mgr = _make_manager(tmp_path)
+        assert mgr._bootstrap_from_cli_auth() is None
+
+    def test_bootstrap_reads_unexpired_cli_token(self, tmp_path, monkeypatch):
+        home = tmp_path / "codex_home"
+        future_exp = int((datetime.now() + timedelta(hours=2)).timestamp())
+        jwt = _build_jwt({"exp": future_exp})
+        _write_cli_auth(home, access_token=jwt, refresh_token="rt.live")
+        monkeypatch.setenv("CODEX_HOME", str(home))
+
+        mgr = _make_manager(tmp_path)
+        boot = mgr._bootstrap_from_cli_auth()
+
+        assert boot is not None
+        assert boot["access_token"] == jwt
+        assert boot["refresh_token"] == "rt.live"
+        # Derived from the JWT exp claim → token reads as valid.
+        assert mgr._is_token_valid(boot) is True
+
+    def test_bootstrap_skips_non_chatgpt_auth_mode(self, tmp_path, monkeypatch):
+        home = tmp_path / "codex_home"
+        _write_cli_auth(home, access_token="x.y.z", auth_mode="apikey")
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        mgr = _make_manager(tmp_path)
+        assert mgr._bootstrap_from_cli_auth() is None
+
+    def test_bootstrap_returns_none_on_malformed_json(self, tmp_path, monkeypatch):
+        home = tmp_path / "codex_home"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "auth.json").write_text("{not valid json")
+        monkeypatch.setenv("CODEX_HOME", str(home))
+        mgr = _make_manager(tmp_path)
+        assert mgr._bootstrap_from_cli_auth() is None
+
+    def test_get_token_uses_cli_bootstrap_without_browser(self, tmp_path, monkeypatch):
+        """With an empty own-cache but a valid CLI auth file, get_token returns
+        the CLI access token and never launches the browser/device flow."""
+        home = tmp_path / "codex_home"
+        future_exp = int((datetime.now() + timedelta(hours=2)).timestamp())
+        jwt = _build_jwt({"exp": future_exp})
+        _write_cli_auth(home, access_token=jwt)
+        monkeypatch.setenv("CODEX_HOME", str(home))
+
+        mgr = _make_manager(tmp_path)  # config_dir is empty → no own cache
+        with patch.object(
+            mgr, "_run_auth_code_flow",
+            side_effect=AssertionError("auth flow must not run when CLI token is valid"),
+        ), patch.object(
+            mgr, "_refresh",
+            side_effect=AssertionError("refresh must not run when CLI token is valid"),
+        ):
+            token = mgr.get_token()
+
+        assert token == jwt
+
+    def test_get_token_refreshes_using_cli_refresh_token_when_expired(
+        self, tmp_path, monkeypatch
+    ):
+        """An expired CLI access token still seeds the refresh_token so get_token
+        silently refreshes instead of forcing a browser login."""
+        home = tmp_path / "codex_home"
+        past_exp = int((datetime.now() - timedelta(hours=1)).timestamp())
+        expired_jwt = _build_jwt({"exp": past_exp})
+        _write_cli_auth(home, access_token=expired_jwt, refresh_token="rt.cli.usable")
+        monkeypatch.setenv("CODEX_HOME", str(home))
+
+        mgr = _make_manager(tmp_path)
+        refreshed = {"access_token": "fresh_from_refresh", "expires_in": 3600}
+        with patch.object(mgr, "_refresh", return_value=refreshed) as mock_refresh, \
+             patch.object(
+                 mgr, "_run_auth_code_flow",
+                 side_effect=AssertionError("browser flow must not run when refresh succeeds"),
+             ):
+            token = mgr.get_token()
+
+        mock_refresh.assert_called_once_with("rt.cli.usable")
+        assert token == "fresh_from_refresh"

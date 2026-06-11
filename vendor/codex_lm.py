@@ -138,6 +138,12 @@ class CodexTokenManager:
     AUTHORIZE_URL: str = "https://auth.openai.com/oauth/authorize"
     TOKEN_URL: str = "https://auth.openai.com/oauth/token"
 
+    # Codex CLI auth file — reused to bootstrap a token when our own cache is
+    # empty, so a user already logged in via the Codex CLI (ChatGPT
+    # subscription) is not forced through a fresh browser PKCE login.
+    # Overridable via the CODEX_HOME env var (mirrors the Codex CLI itself).
+    _CLI_AUTH_FILENAME: str = "auth.json"
+
     # Headless / device-auth fallback endpoints.
     DEVICE_USERCODE_URL: str = "https://auth.openai.com/api/accounts/deviceauth/usercode"
     DEVICE_POLL_URL: str = "https://auth.openai.com/api/accounts/deviceauth/token"
@@ -221,16 +227,18 @@ class CodexTokenManager:
                     logger.debug("Using cached in-memory access token")
                     return self._access_token_cache
 
-            # 2. Disk cache (skipped when force_refresh=True).
+            # 2. Disk cache (skipped when force_refresh=True).  Fall back to the
+            #    Codex CLI's auth.json so an existing ChatGPT-subscription login
+            #    is reused instead of forcing a fresh browser PKCE flow.
             if not force_refresh:
-                disk = self._load_cached_token()
+                disk = self._load_cached_token() or self._bootstrap_from_cli_auth()
                 if disk and self._is_token_valid(disk):
                     self._update_memory_cache(disk)
                     logger.debug("Using disk-cached access token")
                     return disk["access_token"]
 
-            # 3. Try refresh.
-            disk = self._load_cached_token()
+            # 3. Try refresh — prefer our own cache, then the CLI auth file.
+            disk = self._load_cached_token() or self._bootstrap_from_cli_auth()
             refresh_token_val = disk.get("refresh_token") if disk else None
             if refresh_token_val:
                 try:
@@ -737,6 +745,76 @@ class CodexTokenManager:
             logger.warning("Failed to load token file: %s", exc)
             return None
 
+    def _cli_auth_path(self) -> Path:
+        """Return the path to the Codex CLI auth file (``~/.codex/auth.json``).
+
+        Honours the ``CODEX_HOME`` environment variable (as the Codex CLI does)
+        and falls back to ``~/.codex`` when it is unset.
+        """
+        codex_home = os.environ.get("CODEX_HOME")
+        base = Path(codex_home) if codex_home else Path.home() / ".codex"
+        return base / self._CLI_AUTH_FILENAME
+
+    def _bootstrap_from_cli_auth(self) -> Optional[Dict[str, Any]]:
+        """Load a token from the Codex CLI's ``auth.json``, if present and usable.
+
+        The Codex CLI stores ChatGPT-subscription OAuth tokens under
+        ``~/.codex/auth.json`` (``$CODEX_HOME/auth.json``) in the shape::
+
+            {"auth_mode": "chatgpt",
+             "tokens": {"access_token": ..., "refresh_token": ..., ...},
+             "last_refresh": "<ISO-8601>"}
+
+        We reuse those tokens so a user already logged in via the Codex CLI is
+        not forced through a fresh browser PKCE login.  Only the ChatGPT
+        (subscription) auth mode is bootstrapped; an API-key auth file is
+        ignored (it carries no OAuth tokens for the Responses endpoint).
+
+        The access token's own ``exp`` JWT claim is used to derive
+        ``expires_at`` (the CLI file does not store an explicit expiry), so the
+        normal validity / refresh machinery applies.  Returns ``None`` on any
+        problem (missing file, wrong mode, malformed JSON, no access token).
+        """
+        path = self._cli_auth_path()
+        if not path.exists():
+            return None
+        try:
+            with open(path, "r") as fh:
+                cli = json.load(fh)
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.debug("Could not read Codex CLI auth file %s: %s", path, exc)
+            return None
+
+        if cli.get("auth_mode") and cli.get("auth_mode") != "chatgpt":
+            logger.debug(
+                "Codex CLI auth_mode=%r is not 'chatgpt' — skipping bootstrap",
+                cli.get("auth_mode"),
+            )
+            return None
+
+        tokens = cli.get("tokens") or {}
+        access_token = tokens.get("access_token")
+        if not access_token:
+            return None
+
+        # Derive expiry from the access token's own ``exp`` claim.
+        exp = decode_jwt_claim(access_token, ["exp"])
+        if isinstance(exp, (int, float)):
+            expires_at = datetime.fromtimestamp(float(exp)).isoformat()
+        else:
+            # Unknown expiry → leave it out so _is_token_valid fails closed and
+            # a refresh is attempted using the refresh_token below.
+            expires_at = None
+
+        logger.info("Bootstrapped Codex token from CLI auth file %s", path)
+        return {
+            "access_token": access_token,
+            "refresh_token": tokens.get("refresh_token"),
+            "token_type": "Bearer",
+            "expires_at": expires_at,
+            "acquired_at": datetime.now().isoformat(),
+        }
+
     def _is_token_valid(self, token_data: Dict[str, Any]) -> bool:
         """Return ``True`` if *token_data* has a valid, non-expiring access token.
 
@@ -974,10 +1052,17 @@ class CodexLM(BaseLM):
         Each non-system message content is wrapped as
         ``[{"type": "input_text", "text": ...}]`` unless it is already a list.
 
+        Sampling parameters (``temperature``, ``top_p``, ``max_output_tokens``)
+        are OMITTED by default: the ChatGPT-subscription Codex Responses
+        endpoint rejects them with HTTP 400 ("Unsupported parameter: …").  Set
+        ``CODEX_SEND_SAMPLING_PARAMS=1`` to include them for backends that do
+        accept them (e.g. an API-key OpenAI Responses endpoint).
+
         Args:
             messages: List of ``{"role": ..., "content": ...}`` dicts.
             **kwargs: Per-call overrides for ``temperature``, ``top_p``,
-                      and ``max_tokens``.
+                      and ``max_tokens`` (only used when sampling params are
+                      enabled).
 
         Returns:
             A Responses-API-shaped request body dict.
@@ -1004,16 +1089,22 @@ class CodexLM(BaseLM):
                     wrapped_content = [{"type": "input_text", "text": content}]
                 input_items.append({"role": role, "content": wrapped_content})
 
-        return {
+        body: Dict[str, Any] = {
             "model": self.model,
             "store": False,
             "stream": True,
             "instructions": "\n".join(system_parts),
             "input": input_items,
-            "temperature": kwargs.get("temperature", self.temperature),
-            "top_p": kwargs.get("top_p", self.top_p),
-            "max_output_tokens": kwargs.get("max_tokens", self.max_tokens),
         }
+
+        # The ChatGPT-subscription Codex endpoint rejects these as
+        # "Unsupported parameter"; only include them when explicitly opted in.
+        if os.environ.get("CODEX_SEND_SAMPLING_PARAMS") == "1":
+            body["temperature"] = kwargs.get("temperature", self.temperature)
+            body["top_p"] = kwargs.get("top_p", self.top_p)
+            body["max_output_tokens"] = kwargs.get("max_tokens", self.max_tokens)
+
+        return body
 
     # ------------------------------------------------------------------
     # SSE parsing (pure; no I/O)
