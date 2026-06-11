@@ -2,29 +2,35 @@
 
 Verifies that `from vendor import ...` works and that the exported symbols
 are the same objects as in their respective modules.
-"""
 
-import vendor
-from vendor import CopilotLM, CopilotTokenManager, CodexLM, CodexTokenManager
+Note: vendor is NOT imported at module level so that merely collecting this
+file does not trigger any import-time side-effects.  Each test function
+imports what it needs locally, keeping collection import-safe.
+"""
 
 
 def test_copilot_lm_importable_from_vendor():
+    from vendor import CopilotLM
     assert CopilotLM is not None
 
 
 def test_copilot_token_manager_importable_from_vendor():
+    from vendor import CopilotTokenManager
     assert CopilotTokenManager is not None
 
 
 def test_codex_lm_importable_from_vendor():
+    from vendor import CodexLM
     assert CodexLM is not None
 
 
 def test_codex_token_manager_importable_from_vendor():
+    from vendor import CodexTokenManager
     assert CodexTokenManager is not None
 
 
 def test_all_defines_expected_symbols():
+    import vendor
     assert set(vendor.__all__) == {
         "CopilotLM",
         "CopilotTokenManager",
@@ -34,21 +40,25 @@ def test_all_defines_expected_symbols():
 
 
 def test_codex_lm_is_same_object_as_module_export():
+    from vendor import CodexLM
     from vendor.codex_lm import CodexLM as _CodexLM
     assert CodexLM is _CodexLM
 
 
 def test_codex_token_manager_is_same_object_as_module_export():
+    from vendor import CodexTokenManager
     from vendor.codex_lm import CodexTokenManager as _CodexTokenManager
     assert CodexTokenManager is _CodexTokenManager
 
 
 def test_copilot_lm_is_same_object_as_module_export():
+    from vendor import CopilotLM
     from vendor.copilot_lm import CopilotLM as _CopilotLM
     assert CopilotLM is _CopilotLM
 
 
 def test_copilot_token_manager_is_same_object_as_module_export():
+    from vendor import CopilotTokenManager
     from vendor.copilot_lm import CopilotTokenManager as _CopilotTokenManager
     assert CopilotTokenManager is _CopilotTokenManager
 
