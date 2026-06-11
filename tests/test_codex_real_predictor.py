@@ -209,8 +209,8 @@ def test_dspy_predict_through_codex_lm_with_sse_fixture(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not os.environ.get("CODEX_LIVE_TEST"),
-    reason="live Codex test disabled — set CODEX_LIVE_TEST=1 to run",
+    os.environ.get("CODEX_LIVE_TEST", "").strip().lower() not in {"1", "true", "yes", "on"},
+    reason="live Codex test disabled — set CODEX_LIVE_TEST=1 (or true/yes/on) to run",
 )
 def test_codex_live_smoke():  # pragma: no cover
     """Live end-to-end smoke test.

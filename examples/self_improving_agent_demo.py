@@ -54,6 +54,9 @@ def build_agent(provider: str = "copilot") -> SelfImprovingAgent:
             ``"codex"`` it uses CodexLM backed by the ChatGPT/Codex
             Responses API.
 
+    Raises:
+        ValueError: If ``provider`` is not ``"copilot"`` or ``"codex"``.
+
     Returns:
         A configured :class:`SelfImprovingAgent` instance.
     """
@@ -63,10 +66,16 @@ def build_agent(provider: str = "copilot") -> SelfImprovingAgent:
         # same string while still being independent instances.
         primary_lm = CodexLM(model="gpt-5.3-codex-spark", temperature=0.2)
         judge_lm = CodexLM(model="gpt-5.3-codex-spark", temperature=0.0)
-    else:
+    elif provider == "copilot":
         # Primary generator and independent judge are DIFFERENT Copilot models.
+        # Model strings intentionally match the tests/test_demo_models.py contract:
+        # gpt-5-mini is the primary generator, gpt-5.5 is the independent judge.
         primary_lm = CopilotLM(model="gpt-5-mini", temperature=0.2)
         judge_lm = CopilotLM(model="gpt-5.5", temperature=0.0)
+    else:
+        raise ValueError(
+            f"Unknown provider: {provider!r}; expected 'copilot' or 'codex'"
+        )
 
     dspy.configure(lm=primary_lm)
     return SelfImprovingAgent(memory=InMemoryRules(), lab=LocalLab(), judge_lm=judge_lm, max_steps=3)

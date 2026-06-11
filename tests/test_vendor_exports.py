@@ -54,8 +54,64 @@ def test_copilot_token_manager_is_same_object_as_module_export():
 
 
 def test_importing_vendor_does_not_trigger_network():
-    """Importing the vendor package must not raise any network-related error."""
-    # If this import block succeeds without raising, the test passes.
-    import vendor as _v  # noqa: F401
-    assert _v.CopilotLM is not None
-    assert _v.CodexLM is not None
+    """A FRESH interpreter import of vendor must not open any network socket.
+
+    The previous implementation was vacuous: ``vendor`` is already loaded at
+    collection time, so any import-time network call would have fired before
+    this test ever ran.
+
+    This version spawns a clean subprocess so that ``import vendor`` is
+    genuinely the first import.  Before importing, the snippet replaces
+    ``socket.create_connection`` and ``socket.getaddrinfo`` with callables
+    that raise ``RuntimeError`` — any real network initiation at import time
+    therefore explodes with a non-zero exit code.  (``socket.socket`` itself
+    is intentionally NOT patched because the stdlib ``ssl`` module subclasses
+    it at class-definition time.)  The parent asserts ``returncode == 0`` and
+    ``"OK"`` in stdout, proving that a clean first import performs no network
+    I/O.
+    """
+    import subprocess
+    import sys
+    import textwrap
+    from pathlib import Path
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+
+    snippet = textwrap.dedent("""
+        import socket as _socket
+
+        _orig_create_connection = _socket.create_connection
+        _orig_getaddrinfo = _socket.getaddrinfo
+
+
+        def _no_network(*args, **kwargs):
+            raise RuntimeError("import vendor must not make a network call")
+
+
+        # Patch the call-time connection APIs (not socket.socket itself, which
+        # ssl subclasses at class-definition time and must not be disrupted).
+        _socket.create_connection = _no_network
+        _socket.getaddrinfo = _no_network
+        try:
+            import vendor  # noqa: F401
+        finally:
+            _socket.create_connection = _orig_create_connection
+            _socket.getaddrinfo = _orig_getaddrinfo
+
+        print("OK")
+    """)
+
+    result = subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"vendor import triggered a network call or crashed.\n"
+        f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    )
+    assert "OK" in result.stdout, (
+        f"Expected 'OK' in subprocess stdout but got: {result.stdout!r}"
+    )
