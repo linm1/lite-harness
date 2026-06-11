@@ -424,8 +424,9 @@ class CodexTokenManager:
             Raw token response dict.
 
         Raises:
-            RuntimeError: If no authorization code is received in time, or if
-                          the returned state does not match the expected state.
+            RuntimeError: If ``webbrowser.open()`` returns ``False`` (no browser
+                          available), if no authorization code is received in time,
+                          or if the returned state does not match the expected state.
         """
         verifier, challenge = self._generate_pkce()
         state = secrets.token_hex(16)
@@ -518,7 +519,12 @@ class CodexTokenManager:
             f"{'=' * 60}\n",
             flush=True,
         )
-        webbrowser.open(url)
+        browser_launched = webbrowser.open(url)
+        if not browser_launched:
+            raise RuntimeError(
+                "browser launch failed: webbrowser.open() returned False "
+                "(headless environment?). Falling back to device auth."
+            )
 
         thread.join(timeout=self._CALLBACK_TIMEOUT_SECONDS + 5)
 
@@ -1036,11 +1042,17 @@ class CodexLM(BaseLM):
                     "model": self.model,
                     "usage": {"prompt_tokens": int, "completion_tokens": int},
                 }
+
+            ``finish_reason`` is ``"stop"`` when a terminal event
+            (``response.completed`` or ``response.done``) was seen, ``"length"``
+            when the terminal event was ``response.incomplete`` OR when the
+            stream ended at EOF without any terminal event (truncated stream).
         """
         accumulated_text = ""
         usage: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         finish_reason = "stop"
         done = False
+        terminal_event_seen = False  # True once a response.completed/done/incomplete event fires
 
         # Per-event state (reset at each blank-line boundary).
         current_event_type: Optional[str] = None
@@ -1048,7 +1060,7 @@ class CodexLM(BaseLM):
 
         def _flush_event() -> None:
             """Process the buffered data lines for the current event."""
-            nonlocal accumulated_text, usage, finish_reason, done
+            nonlocal accumulated_text, usage, finish_reason, done, terminal_event_seen
 
             if not data_buffer:
                 return
@@ -1089,6 +1101,7 @@ class CodexLM(BaseLM):
                     finish_reason = "length"
                 else:
                     finish_reason = "stop"
+                terminal_event_seen = True
                 done = True
 
         for line in lines:
@@ -1119,6 +1132,13 @@ class CodexLM(BaseLM):
         # Flush any trailing event not followed by a blank line (EOF case).
         if not done:
             _flush_event()
+
+        # If we reached EOF without ever seeing a terminal event (response.completed /
+        # response.done / response.incomplete), the stream was truncated.  Report
+        # finish_reason="length" so callers can distinguish a clean stop from a
+        # dropped/truncated connection.  The accumulated text is still returned.
+        if not terminal_event_seen:
+            finish_reason = "length"
 
         return {
             "choices": [

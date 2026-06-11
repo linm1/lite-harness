@@ -998,3 +998,217 @@ class TestMakeRequestClosesResponse:
         # Both responses must have had __exit__ called (i.e. the context manager closed)
         for r in responses:
             r.__exit__.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# 13. EOF without terminal event → truncated stream (FIX 1, HIGH)
+# ---------------------------------------------------------------------------
+
+
+class TestEofWithoutTerminalEvent:
+    def test_eof_without_terminal_event_yields_length_finish_reason(self):
+        """RED-first: EOF after only delta events (no terminal event) must yield
+        finish_reason='length' (truncation), NOT 'stop'."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "partial"})
+        # Only a delta event — NO response.completed / response.done / response.incomplete
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {good_payload}',
+            '',
+            # EOF with no terminal event
+        ]
+        result = lm._parse_sse_stream(lines)
+        # Must not silently present truncation as success
+        assert result["choices"][0]["finish_reason"] != "stop", (
+            "Expected finish_reason != 'stop' for truncated stream (EOF before terminal event)"
+        )
+        assert result["choices"][0]["finish_reason"] == "length"
+        # Partial text must still be returned (don't discard accumulated deltas)
+        assert result["choices"][0]["message"]["content"] == "partial"
+
+    def test_eof_without_terminal_event_no_trailing_blank_yields_length(self):
+        """EOF without trailing blank AND without terminal event → finish_reason='length'."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "flush"})
+        # No trailing blank, no terminal event — pure truncation
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {good_payload}',
+            # NO blank line, NO terminal event — EOF
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "length"
+        assert result["choices"][0]["message"]["content"] == "flush"
+
+    def test_terminal_event_at_eof_no_trailing_blank_still_stop(self):
+        """A final event that has a terminal type but lacks a trailing blank line
+        (EOF flushes it) must still yield finish_reason='stop' — it IS a clean end."""
+        lm = _make_lm()
+        delta_payload = json.dumps({"type": "response.output_text.delta", "delta": "done_text"})
+        completed_payload = json.dumps({"type": "response.completed"})
+        # The response.completed event has no trailing blank — EOF flushes it
+        lines = [
+            'event: response.output_text.delta',
+            f'data: {delta_payload}',
+            '',
+            'event: response.completed',
+            f'data: {completed_payload}',
+            # NO trailing blank — EOF flush triggers here, but terminal event IS present
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "stop"
+        assert result["choices"][0]["message"]["content"] == "done_text"
+
+    def test_stream_with_terminal_event_properly_terminated_still_stop(self):
+        """A normally-terminated stream (terminal event + trailing blank) must
+        still yield finish_reason='stop' — regression guard."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "hello"}},
+            {"type": "response.completed", "data": {}},
+        ]
+        result = lm._parse_sse_stream(_sse_lines(events))
+        assert result["choices"][0]["finish_reason"] == "stop"
+        assert result["choices"][0]["message"]["content"] == "hello"
+
+
+# ---------------------------------------------------------------------------
+# 14. webbrowser.open() False → fall back to device auth (FIX 2, MEDIUM)
+# ---------------------------------------------------------------------------
+
+
+def _make_patched_token_manager_instance():
+    """Return a bare CodexTokenManager instance with infrastructure attributes set,
+    suitable for testing _browser_auth_flow and _run_auth_code_flow in isolation."""
+    import vendor.codex_lm as _mod
+
+    mgr = _mod.CodexTokenManager.__new__(_mod.CodexTokenManager)
+    mgr._callback_host = "127.0.0.1"
+    mgr._callback_port = 0
+    mgr._CALLBACK_TIMEOUT_SECONDS = 1  # short so tests don't hang
+    return mgr
+
+
+def _base_server_patches():
+    """Return a dict of common patch context-manager mocks needed to prevent
+    the real HTTPServer / threading from running in tests."""
+    import threading as _threading
+
+    class _FakeThread:
+        def __init__(self, **kwargs):
+            self.daemon = kwargs.get("daemon", False)
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: Optional[float] = None) -> None:
+            pass  # Return immediately — no wait
+
+    fake_event = MagicMock()
+    fake_event.wait.return_value = True
+    fake_event.is_set.return_value = False
+
+    fake_server = MagicMock()
+
+    return _FakeThread, fake_event, fake_server
+
+
+class TestBrowserOpenFallback:
+    """webbrowser.open() returning False must trigger device-auth fallback
+    promptly instead of blocking on the callback server for the full timeout.
+
+    All tests operate at _browser_auth_flow level with HTTPServer and threading
+    fully mocked to prevent any real network or blocking activity.
+    """
+
+    def test_webbrowser_open_false_raises_promptly_in_browser_flow(self):
+        """RED-first: when webbrowser.open returns False, _browser_auth_flow must
+        raise RuntimeError promptly (before thread.join blocks for the full timeout)
+        rather than blocking for _CALLBACK_TIMEOUT_SECONDS seconds."""
+        import vendor.codex_lm as _mod
+
+        mgr = _make_patched_token_manager_instance()
+        FakeThread, fake_event, fake_server = _base_server_patches()
+
+        join_called = []
+        original_join = FakeThread.join
+
+        class TrackingThread(FakeThread):
+            def join(self, timeout=None):
+                join_called.append(timeout)
+                super().join(timeout=timeout)
+
+        with (
+            patch.object(mgr.__class__, "_generate_pkce", return_value=("verifier", "challenge")),
+            patch.object(mgr.__class__, "_build_authorize_url", return_value="https://example.com/auth"),
+            patch("vendor.codex_lm.webbrowser.open", return_value=False),
+            patch("vendor.codex_lm.threading.Thread", TrackingThread),
+            patch("vendor.codex_lm.threading.Event", return_value=fake_event),
+            patch("vendor.codex_lm.HTTPServer", return_value=fake_server),
+        ):
+            with pytest.raises(RuntimeError, match="[Bb]rowser"):
+                mgr._browser_auth_flow()
+
+        # The join must NOT have been called (we raised before entering the wait)
+        assert not join_called, (
+            "thread.join must NOT be called when webbrowser.open returns False; "
+            "the flow should raise immediately to avoid blocking"
+        )
+
+    def test_webbrowser_open_false_triggers_device_auth_via_run_flow(self):
+        """_run_auth_code_flow must call _device_auth_flow when webbrowser.open
+        returns False (i.e. the browser launch failure propagates to fallback)."""
+        import vendor.codex_lm as _mod
+
+        mgr = _make_patched_token_manager_instance()
+        FakeThread, fake_event, fake_server = _base_server_patches()
+
+        device_called = []
+
+        def fake_device_auth():
+            device_called.append(True)
+            return {"access_token": "device_tok"}
+
+        mgr._device_auth_flow = fake_device_auth  # type: ignore[method-assign]
+
+        with (
+            patch.object(mgr.__class__, "_generate_pkce", return_value=("verifier", "challenge")),
+            patch.object(mgr.__class__, "_build_authorize_url", return_value="https://example.com/auth"),
+            patch("vendor.codex_lm.webbrowser.open", return_value=False),
+            patch("vendor.codex_lm.threading.Thread", FakeThread),
+            patch("vendor.codex_lm.threading.Event", return_value=fake_event),
+            patch("vendor.codex_lm.HTTPServer", return_value=fake_server),
+        ):
+            result = mgr._run_auth_code_flow()
+
+        assert device_called, "_device_auth_flow must be called when webbrowser.open returns False"
+        assert result == {"access_token": "device_tok"}
+
+    def test_webbrowser_open_true_proceeds_to_thread_join(self):
+        """When webbrowser.open returns True the code must enter thread.join
+        (callback-wait path), not raise before joining."""
+        import vendor.codex_lm as _mod
+
+        mgr = _make_patched_token_manager_instance()
+        FakeThread, fake_event, fake_server = _base_server_patches()
+
+        join_called = []
+
+        class TrackingThread(FakeThread):
+            def join(self, timeout=None):
+                join_called.append(timeout)
+
+        with (
+            patch.object(mgr.__class__, "_generate_pkce", return_value=("verifier", "challenge")),
+            patch.object(mgr.__class__, "_build_authorize_url", return_value="https://example.com/auth"),
+            patch("vendor.codex_lm.webbrowser.open", return_value=True),
+            patch("vendor.codex_lm.threading.Thread", TrackingThread),
+            patch("vendor.codex_lm.threading.Event", return_value=fake_event),
+            patch("vendor.codex_lm.HTTPServer", return_value=fake_server),
+        ):
+            # No code received → RuntimeError from _browser_auth_flow. That's fine.
+            with pytest.raises(RuntimeError):
+                mgr._browser_auth_flow()
+
+        assert join_called, "thread.join must be called when webbrowser.open returns True"
