@@ -1212,3 +1212,135 @@ class TestBrowserOpenFallback:
                 mgr._browser_auth_flow()
 
         assert join_called, "thread.join must be called when webbrowser.open returns True"
+
+
+# ---------------------------------------------------------------------------
+# 15. [DONE] sentinel must yield finish_reason="stop" (FIX 1 regression)
+# ---------------------------------------------------------------------------
+
+
+class TestDoneSentinelFinishReason:
+    """Regression: data: [DONE] sentinel must be treated as a clean terminal event,
+    yielding finish_reason='stop', not 'length'."""
+
+    def test_done_sentinel_yields_stop_finish_reason(self):
+        """RED-first: a stream ending in data: [DONE] (after delta events) must
+        yield finish_reason='stop', not 'length'.
+
+        Before the fix, the [DONE] path set done=True but NOT terminal_event_seen=True,
+        so the EOF fallback `if not terminal_event_seen: finish_reason='length'` ran
+        and wrongly overwrote the result to 'length'."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "text"})
+        lines = [
+            "event: response.output_text.delta",
+            f"data: {good_payload}",
+            "",
+            "data: [DONE]",
+            "",
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "stop", (
+            "data: [DONE] is a clean terminator and must yield finish_reason='stop', not 'length'"
+        )
+        # Content must still be accumulated correctly (regression guard)
+        assert result["choices"][0]["message"]["content"] == "text"
+
+    def test_done_sentinel_no_delta_yields_stop(self):
+        """[DONE] with no preceding delta events must still yield finish_reason='stop'."""
+        lm = _make_lm()
+        lines = [
+            "data: [DONE]",
+            "",
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "stop"
+
+    def test_done_sentinel_vs_response_incomplete_still_length(self):
+        """response.incomplete (not [DONE]) must still yield finish_reason='length'
+        (regression guard for the other terminal-event path)."""
+        lm = _make_lm()
+        events = [
+            {"type": "response.output_text.delta", "data": {"delta": "partial"}},
+            {"type": "response.incomplete", "data": {}},
+        ]
+        result = lm._parse_sse_stream(_sse_lines(events))
+        assert result["choices"][0]["finish_reason"] == "length"
+
+    def test_eof_no_terminal_still_length_after_done_fix(self):
+        """EOF without any terminal event (no [DONE], no response.*) must still
+        yield finish_reason='length' (regression guard)."""
+        lm = _make_lm()
+        good_payload = json.dumps({"type": "response.output_text.delta", "delta": "partial"})
+        lines = [
+            "event: response.output_text.delta",
+            f"data: {good_payload}",
+            "",
+        ]
+        result = lm._parse_sse_stream(lines)
+        assert result["choices"][0]["finish_reason"] == "length"
+
+
+# ---------------------------------------------------------------------------
+# 16. Browser-launch-failure closes callback server (FIX 2 regression)
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserLaunchFailureClosesServer:
+    """Regression: when webbrowser.open() returns False, the callback HTTPServer
+    must be closed (server_close called) before falling back to device auth,
+    so the ephemeral port is released immediately rather than being held until
+    the serve loop's deadline expires."""
+
+    def test_server_close_called_on_browser_open_false(self):
+        """RED-first: server.server_close() must be called when webbrowser.open()
+        returns False.
+
+        Before the fix, the early-exit path (raise RuntimeError) jumped out of
+        _browser_auth_flow without calling server.server_close(), leaving the
+        daemon thread bound to the port until its deadline."""
+        import vendor.codex_lm as _mod
+
+        mgr = _make_patched_token_manager_instance()
+        FakeThread, fake_event, fake_server = _base_server_patches()
+
+        with (
+            patch.object(mgr.__class__, "_generate_pkce", return_value=("verifier", "challenge")),
+            patch.object(mgr.__class__, "_build_authorize_url", return_value="https://example.com/auth"),
+            patch("vendor.codex_lm.webbrowser.open", return_value=False),
+            patch("vendor.codex_lm.threading.Thread", FakeThread),
+            patch("vendor.codex_lm.threading.Event", return_value=fake_event),
+            patch("vendor.codex_lm.HTTPServer", return_value=fake_server),
+        ):
+            with pytest.raises(RuntimeError, match="[Bb]rowser"):
+                mgr._browser_auth_flow()
+
+        # server_close() must have been called to release the port
+        fake_server.server_close.assert_called(), (
+            "server.server_close() must be called on the browser-launch-failed path "
+            "to release the ephemeral port before the device-auth fallback"
+        )
+
+    def test_done_event_set_on_browser_open_false(self):
+        """The done/stop threading.Event must be set when webbrowser.open() returns
+        False so the serve loop in the daemon thread exits promptly."""
+        import vendor.codex_lm as _mod
+
+        mgr = _make_patched_token_manager_instance()
+        FakeThread, fake_event, fake_server = _base_server_patches()
+
+        with (
+            patch.object(mgr.__class__, "_generate_pkce", return_value=("verifier", "challenge")),
+            patch.object(mgr.__class__, "_build_authorize_url", return_value="https://example.com/auth"),
+            patch("vendor.codex_lm.webbrowser.open", return_value=False),
+            patch("vendor.codex_lm.threading.Thread", FakeThread),
+            patch("vendor.codex_lm.threading.Event", return_value=fake_event),
+            patch("vendor.codex_lm.HTTPServer", return_value=fake_server),
+        ):
+            with pytest.raises(RuntimeError, match="[Bb]rowser"):
+                mgr._browser_auth_flow()
+
+        # done event must be set so the serve loop stops
+        fake_event.set.assert_called(), (
+            "done event must be set when browser launch fails so the serve thread exits"
+        )

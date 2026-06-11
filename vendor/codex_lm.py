@@ -521,6 +521,14 @@ class CodexTokenManager:
         )
         browser_launched = webbrowser.open(url)
         if not browser_launched:
+            # Stop the callback server promptly instead of leaving the serving
+            # thread looping until the full callback deadline: signal the serve
+            # loop to exit and explicitly close the server to release the
+            # ephemeral port, then raise WITHOUT joining so the fallback is
+            # immediate (the serve thread is a daemon and server_close() is
+            # idempotent, so its own finally closing again is harmless).
+            done.set()
+            server.server_close()
             raise RuntimeError(
                 "browser launch failed: webbrowser.open() returned False "
                 "(headless environment?). Falling back to device auth."
@@ -1068,7 +1076,12 @@ class CodexLM(BaseLM):
             joined = "\n".join(data_buffer)
 
             # Handle the [DONE] sentinel (OpenAI-style end-of-stream marker).
+            # Treat [DONE] as a clean terminal event so the EOF-fallback path
+            # (`if not terminal_event_seen: finish_reason="length"`) does NOT
+            # override the result to "length" — [DONE] is a clean stop.
             if joined.strip() == "[DONE]":
+                finish_reason = "stop"
+                terminal_event_seen = True
                 done = True
                 return
 
