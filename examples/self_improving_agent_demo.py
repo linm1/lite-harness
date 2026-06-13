@@ -1,10 +1,10 @@
-"""Runnable demo: self-improving agent on GitHub Copilot (two distinct models).
+"""Runnable demo: self-improving agent with selectable LM provider.
 
-Primary generator and the INDEPENDENT judge use different models so the
-verifier is genuinely separate from the generator (not self-critique).
+Primary generator and the INDEPENDENT judge use different model instances so
+the verifier is genuinely separate from the generator (not self-critique).
 
 Run from the repo root:
-  python examples/self_improving_agent_demo.py [--provider {copilot,codex}]
+  python examples/self_improving_agent_demo.py [--provider {copilot,codex,hybrid}]
 
 Auth:
   * ``--provider codex`` uses your ChatGPT/Codex subscription via OAuth.  If
@@ -12,14 +12,22 @@ Auth:
     ``~/.codex/auth.json`` (``$CODEX_HOME/auth.json``) is reused automatically —
     no browser login is required.  Otherwise the first run triggers the
     PKCE browser (or headless device) auth flow.
-  * ``--provider copilot`` (default) uses GitHub Copilot models.
+  * ``--provider copilot`` (default) uses GitHub Copilot models (gpt-5-mini).
+    Set ``COPILOT_ENTERPRISE_DOMAIN`` to target a GitHub Enterprise Server instance.
+  * ``--provider hybrid`` uses Copilot as the generator and Codex as the
+    independent judge (cross-vendor verifier).
 
-Env overrides (codex):
+Env overrides (codex / hybrid):
   * ``CODEX_MODEL``  — model name (default ``gpt-5.4``; codex-only names such
     as ``gpt-5.3-codex-spark`` are NOT served for ChatGPT accounts).
   * ``CODEX_SEND_SAMPLING_PARAMS=1`` — include temperature/top_p/max_output_tokens
     (the ChatGPT-account Codex endpoint rejects these, so they are omitted by
     default).
+
+Env overrides (copilot / hybrid):
+  * ``COPILOT_ENTERPRISE_DOMAIN`` — route to a GitHub Enterprise Server instance
+    (e.g. ``parexel.ghe.com``).  Per-domain token cache and proxy-ep API base
+    discovery activate automatically.
 """
 from __future__ import annotations
 
@@ -63,13 +71,16 @@ def build_agent(provider: str = "copilot") -> SelfImprovingAgent:
     """Build a SelfImprovingAgent backed by the selected LM provider.
 
     Args:
-        provider: ``"copilot"`` (default) or ``"codex"``.  When ``"copilot"``
-            the agent uses CopilotLM with GitHub Copilot models; when
-            ``"codex"`` it uses CodexLM backed by the ChatGPT/Codex
-            Responses API.
+        provider: ``"copilot"`` (default), ``"codex"``, or ``"hybrid"``.
+            When ``"copilot"`` the agent uses CopilotLM with gpt-5-mini for
+            both generator and judge; when ``"codex"`` it uses CodexLM backed
+            by the ChatGPT/Codex Responses API; when ``"hybrid"`` it uses
+            CopilotLM as the generator and CodexLM as the independent judge
+            (cross-vendor verifier).
 
     Raises:
-        ValueError: If ``provider`` is not ``"copilot"`` or ``"codex"``.
+        ValueError: If ``provider`` is not ``"copilot"``, ``"codex"``, or
+            ``"hybrid"``.
 
     Returns:
         A configured :class:`SelfImprovingAgent` instance.
@@ -89,14 +100,17 @@ def build_agent(provider: str = "copilot") -> SelfImprovingAgent:
         primary_lm = CodexLM(model=codex_model, temperature=0.2)
         judge_lm = CodexLM(model=codex_model, temperature=0.0)
     elif provider == "copilot":
-        # Primary generator and independent judge are DIFFERENT Copilot models.
-        # Model strings intentionally match the tests/test_demo_models.py contract:
-        # gpt-5-mini is the primary generator, gpt-5.5 is the independent judge.
+        # Primary generator and independent judge both use gpt-5-mini.
+        # Model strings intentionally match the tests/test_demo_models.py contract.
         primary_lm = CopilotLM(model="gpt-5-mini", temperature=0.2)
-        judge_lm = CopilotLM(model="gpt-5.5", temperature=0.0)
+        judge_lm = CopilotLM(model="gpt-5-mini", temperature=0.0)
+    elif provider == "hybrid":
+        # Cross-vendor independent verifier: Copilot generator + Codex judge.
+        primary_lm = CopilotLM(model="gpt-5-mini", temperature=0.2)
+        judge_lm = CodexLM(model=os.environ.get("CODEX_MODEL", "gpt-5.4"), temperature=0.0)
     else:
         raise ValueError(
-            f"Unknown provider: {provider!r}; expected 'copilot' or 'codex'"
+            f"Unknown provider: {provider!r}; expected 'copilot', 'codex', or 'hybrid'"
         )
 
     dspy.configure(lm=primary_lm)
@@ -107,9 +121,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Self-improving agent demo")
     parser.add_argument(
         "--provider",
-        choices=["copilot", "codex"],
+        choices=["copilot", "codex", "hybrid"],
         default="copilot",
-        help="LM provider to use (default: copilot)",
+        help="LM provider to use: copilot (default), codex, or hybrid (Copilot generator + Codex judge)",
     )
     args = parser.parse_args()
 

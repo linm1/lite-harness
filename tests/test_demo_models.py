@@ -35,7 +35,7 @@ class FakeCodexLM:
     [
         (
             "copilot",
-            ["gpt-5-mini", "gpt-5.5"],
+            ["gpt-5-mini", "gpt-5-mini"],
         ),
         (
             "codex",
@@ -54,6 +54,7 @@ def test_build_agent_uses_correct_provider_models(
     # Isolate from an ambient CODEX_MODEL override so the default-model
     # contract is exercised deterministically.
     monkeypatch.delenv("CODEX_MODEL", raising=False)
+    monkeypatch.delenv("COPILOT_ENTERPRISE_DOMAIN", raising=False)
     monkeypatch.setattr(demo, "CopilotLM", FakeCopilotLM)
     monkeypatch.setattr(demo, "CodexLM", FakeCodexLM)
     monkeypatch.setattr(demo.dspy, "configure", lambda **kwargs: configured.update(kwargs))
@@ -82,25 +83,62 @@ def test_demo_uses_requested_copilot_models(monkeypatch):
     """Preserve the original test by name so any external reference still works.
 
     Also patches both LMs for provider isolation (FIX 4).
-    Model strings gpt-5-mini (primary) / gpt-5.5 (judge) intentionally match
+    Model strings gpt-5-mini (primary) / gpt-5-mini (judge) intentionally match
     the tests/test_demo_models.py contract — see build_agent copilot branch.
     """
     FakeCopilotLM.instances = []
     FakeCodexLM.instances = []
     configured: dict = {}
 
+    monkeypatch.delenv("COPILOT_ENTERPRISE_DOMAIN", raising=False)
     monkeypatch.setattr(demo, "CopilotLM", FakeCopilotLM)
     monkeypatch.setattr(demo, "CodexLM", FakeCodexLM)
     monkeypatch.setattr(demo.dspy, "configure", lambda **kwargs: configured.update(kwargs))
 
     agent = demo.build_agent()
 
-    assert [lm.model for lm in FakeCopilotLM.instances] == ["gpt-5-mini", "gpt-5.5"]
+    assert [lm.model for lm in FakeCopilotLM.instances] == ["gpt-5-mini", "gpt-5-mini"]
     assert configured["lm"] is FakeCopilotLM.instances[0]
     assert agent.judge_lm is FakeCopilotLM.instances[1]
     # Provider isolation: CodexLM must never have been touched.
     assert FakeCodexLM.instances == [], (
         f"CodexLM was unexpectedly instantiated: {FakeCodexLM.instances}"
+    )
+
+
+def test_build_agent_hybrid_uses_both_providers(monkeypatch):
+    """Hybrid provider must build exactly one CopilotLM (gpt-5-mini) and one CodexLM (gpt-5.4).
+
+    Unlike the parametrized isolation test, hybrid intentionally builds BOTH providers,
+    so this is a separate test that does not assert provider isolation.
+    """
+    FakeCopilotLM.instances = []
+    FakeCodexLM.instances = []
+    configured: dict = {}
+
+    monkeypatch.delenv("CODEX_MODEL", raising=False)
+    monkeypatch.delenv("COPILOT_ENTERPRISE_DOMAIN", raising=False)
+    monkeypatch.setattr(demo, "CopilotLM", FakeCopilotLM)
+    monkeypatch.setattr(demo, "CodexLM", FakeCodexLM)
+    monkeypatch.setattr(demo.dspy, "configure", lambda **kwargs: configured.update(kwargs))
+
+    agent = demo.build_agent(provider="hybrid")
+
+    assert len(FakeCopilotLM.instances) == 1, (
+        f"Expected exactly one CopilotLM instance, got {FakeCopilotLM.instances}"
+    )
+    assert FakeCopilotLM.instances[0].model == "gpt-5-mini"
+
+    assert len(FakeCodexLM.instances) == 1, (
+        f"Expected exactly one CodexLM instance, got {FakeCodexLM.instances}"
+    )
+    assert FakeCodexLM.instances[0].model == "gpt-5.4"
+
+    assert configured["lm"] is FakeCopilotLM.instances[0], (
+        "dspy.configure must be called with the CopilotLM generator as primary lm"
+    )
+    assert agent.judge_lm is FakeCodexLM.instances[0], (
+        "judge_lm must be the CodexLM instance"
     )
 
 
