@@ -31,6 +31,10 @@ pytest "tests/test_demo_models.py::test_build_agent_uses_correct_provider_models
 # Run the live demo (makes real LLM calls — never in CI)
 python examples/self_improving_agent_demo.py --provider copilot   # default
 python examples/self_improving_agent_demo.py --provider codex
+python examples/self_improving_agent_demo.py --provider hybrid    # Copilot generator + Codex judge
+
+# Enterprise Copilot (set domain before running)
+COPILOT_ENTERPRISE_DOMAIN=parexel.ghe.com python examples/self_improving_agent_demo.py --provider copilot
 ```
 
 `pyproject.toml` sets `pythonpath = ["src", "."]`, so `self_improving_agent`
@@ -98,6 +102,12 @@ instead of API keys. This is where the project's recent work concentrated.
   chat-completions API; GitHub OAuth **device flow**. GPT-5 family needs
   `max_completion_tokens` (see `uses_max_completion_tokens`). The VS Code client
   ID and `VS_CODE_HEADERS` are the only ones GitHub authorizes — don't substitute.
+  Enterprise/business Copilot is supported via `COPILOT_ENTERPRISE_DOMAIN` (or
+  the `enterprise_domain=` constructor arg): per-domain endpoints are built at
+  init time, the API base is resolved dynamically via `proxy-ep` from the session
+  token with an SSRF guard (`_is_trusted_api_host`), and the token cache is
+  per-domain (`token-<domain>-<hash>.json`) so switching domains never reuses a
+  stale credential.
 - [codex_lm.py](vendor/codex_lm.py) — `CodexLM` over the ChatGPT/Codex
   **Responses API with SSE streaming**; PKCE auth-code flow (browser) with a
   headless device-auth fallback. `CodexTokenManager` bootstraps from the Codex

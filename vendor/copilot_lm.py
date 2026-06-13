@@ -1,6 +1,8 @@
 # Vendored from ../copilot-dspy/copilot_dspy_client.py (GitHub Copilot DSPy BaseLM adapter).
 # Source of truth lives in the copilot-dspy project; update there and re-vendor if auth changes.
 # Provides CopilotLM(model=...) — a dspy BaseLM backed by the GitHub Copilot Chat API via OAuth device flow.
+# Enterprise/business Copilot is supported via COPILOT_ENTERPRISE_DOMAIN (per-domain endpoints +
+# proxy-ep API base with SSRF guard + per-domain token cache).
 """DSPy GitHub Copilot Language Model Client
 
 A portable DSPy BaseLM implementation that authenticates via GitHub's
@@ -20,11 +22,19 @@ Usage::
 Auth:
     First run triggers GitHub device flow — a code is displayed in the
     terminal and the user enters it at github.com/login/device. The
-    resulting token is cached at ~/.config/copilot-dspy/token.json for
-    subsequent runs.
+    resulting token is cached at ~/.config/copilot-dspy/token-<domain>-<hash>.json
+    for subsequent runs (per-domain cache — a stale token.json from an older
+    version is not reused).
+
+Enterprise:
+    Set COPILOT_ENTERPRISE_DOMAIN (or pass enterprise_domain= to CopilotLM)
+    to point at a GitHub Enterprise Server instance. The per-domain token
+    cache, device flow, and proxy-ep API base discovery all activate
+    automatically.
 """
 
 import asyncio
+import hashlib
 import os
 import json
 import re
@@ -34,6 +44,7 @@ from typing import Optional, Any, Dict, List, Tuple
 from datetime import datetime, timedelta
 from pathlib import Path
 import threading
+from urllib.parse import urlparse
 
 import requests
 
@@ -81,20 +92,36 @@ class CopilotTokenManager:
     The VS Code GitHub App client ID (``Iv1.b507a08c87ecfe98``) is the only
     client ID GitHub authorises for third-party Copilot access; you cannot
     substitute your own OAuth app here.
-    """
 
-    DEVICE_CODE_URL = "https://github.com/login/device/code"
-    DEVICE_AUTH_URL = "https://github.com/login/oauth/access_token"
-    # Exchanges the OAuth ghu_* token for a short-lived Copilot session token.
-    COPILOT_TOKEN_URL = "https://api.github.com/copilot_internal/v2/token"
+    Enterprise: pass ``enterprise_domain`` (or set ``COPILOT_ENTERPRISE_DOMAIN``)
+    to target a GitHub Enterprise Server instance. The token cache filename is
+    per-domain (``token-<domain>-<hash>.json``) so switching domains does not
+    reuse a stale token from the previous domain. A plain ``token.json`` created
+    by older versions of this client is therefore no longer loaded automatically.
+    """
 
     _FALLBACK_CLIENT_ID = "Iv1.b507a08c87ecfe98"
     GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 
-    def __init__(self, config_dir: Optional[str] = None):
+    def __init__(self, config_dir: Optional[str] = None, enterprise_domain: Optional[str] = None):
         self.config_dir = Path(config_dir or Path.home() / ".config" / "copilot-dspy")
         self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.token_file = self.config_dir / "token.json"
+
+        # Resolve domain: explicit arg > env var > default.
+        candidates = (enterprise_domain, os.environ.get("COPILOT_ENTERPRISE_DOMAIN"), "github.com")
+        raw_domain = next((c.strip() for c in candidates if c and c.strip()), "github.com")
+        self.domain = self._normalize_domain(raw_domain) or "github.com"
+
+        # Per-domain endpoint URLs (instance attrs, replacing the removed class constants).
+        self.device_code_url = f"https://{self.domain}/login/device/code"
+        self.device_auth_url = f"https://{self.domain}/login/oauth/access_token"
+        self.copilot_token_url = f"https://api.{self.domain}/copilot_internal/v2/token"
+
+        # Per-domain token cache (avoids stale token.json from an older client version).
+        safe_domain = re.sub(r"[^A-Za-z0-9.\-]", "_", self.domain)
+        domain_hash = hashlib.sha256(self.domain.encode()).hexdigest()[:8]
+        self.token_file = self.config_dir / f"token-{safe_domain}-{domain_hash}.json"
+
         self.lock = threading.Lock()
         self._token_cache: Optional[Dict[str, Any]] = None
         self.CLIENT_ID = os.environ.get("GITHUB_CLIENT_ID", self._FALLBACK_CLIENT_ID)
@@ -136,7 +163,7 @@ class CopilotTokenManager:
     def _get_session_token(self, oauth_token: str) -> Tuple[str, float]:
         """Exchange an OAuth ghu_* token for a short-lived Copilot session token."""
         response = self._http.get(
-            self.COPILOT_TOKEN_URL,
+            self.copilot_token_url,
             headers={
                 "Accept": "application/json",
                 "Authorization": f"Bearer {oauth_token}",
@@ -195,7 +222,7 @@ class CopilotTokenManager:
     def _device_flow_auth(self) -> str:
         """Run GitHub OAuth device flow and return the new ghu_* access token."""
         response = self._http.post(
-            self.DEVICE_CODE_URL,
+            self.device_code_url,
             data={"client_id": self.CLIENT_ID, "scope": "read:user"},
             headers={"Accept": "application/json"},
         )
@@ -220,7 +247,7 @@ class CopilotTokenManager:
         for _ in range(120):  # 10-minute window
             time.sleep(interval)
             resp = self._http.post(
-                self.DEVICE_AUTH_URL,
+                self.device_auth_url,
                 data={
                     "client_id": self.CLIENT_ID,
                     "device_code": device_code,
@@ -253,7 +280,7 @@ class CopilotTokenManager:
     def _refresh_token(self, refresh_token: str) -> str:
         """Attempt to renew the OAuth token using a stored refresh_token."""
         resp = self._http.post(
-            self.DEVICE_AUTH_URL,
+            self.device_auth_url,
             data={
                 "client_id": self.CLIENT_ID,
                 "grant_type": "refresh_token",
@@ -294,6 +321,73 @@ class CopilotTokenManager:
             pass
         self._token_cache = token_data
 
+    @staticmethod
+    def _normalize_domain(raw: str) -> str:
+        """Normalise a user-supplied domain or URL to a bare, lowercased host."""
+        raw = raw.strip()
+        if not raw:
+            return raw
+        if "://" in raw:
+            parsed = urlparse(raw)
+        else:
+            parsed = urlparse(f"//{raw.lstrip('/')}")
+        host = parsed.hostname
+        if host:
+            return host.lower()
+        stripped = raw.lstrip("/").rstrip("/")
+        return stripped.lower()
+
+    @staticmethod
+    def _parse_proxy_ep(session_token: str) -> Optional[str]:
+        """Extract the ``proxy-ep`` host from a session token, or None.
+
+        The token is a ``;``-delimited list of ``key=value`` pairs.
+        """
+        for pair in session_token.split(";"):
+            key, sep, value = pair.partition("=")
+            if sep and key.strip() == "proxy-ep":
+                return value.strip()
+        return None
+
+    def _is_trusted_api_host(self, host: str) -> bool:
+        """Return True only for hosts we are willing to route chat traffic to (SSRF guard)."""
+        if not host:
+            return False
+        if host == "githubcopilot.com" or host.endswith(".githubcopilot.com"):
+            return True
+        # The leading dot ensures e.g. "evilparexel.ghe.com" is NOT trusted for domain "parexel.ghe.com".
+        if self.domain != "github.com" and (
+            host == self.domain or host.endswith(f".{self.domain}")
+        ):
+            return True
+        return False
+
+    def get_api_base(self) -> str:
+        """Return the Copilot chat API base URL for this domain.
+
+        1. For default github.com, always return the hardcoded public endpoint
+           (proxy-ep is intentionally NOT consulted — preserves the byte-for-byte
+           default and avoids any token fetch on the consumer path).
+        2. For an enterprise domain, parse proxy-ep from the session token, swap a
+           leading ``proxy.`` for ``api.``, and use it ONLY if the host passes trust
+           validation (prevents SSRF via a hostile token).
+        3. Otherwise fall back to ``https://copilot-api.<domain>``.
+        """
+        if self.domain == "github.com":
+            return "https://api.githubcopilot.com"
+        self.get_token()
+        if self._session_token:
+            proxy_host = self._parse_proxy_ep(self._session_token)
+            if proxy_host:
+                api_host = re.sub(r"^proxy\.", "api.", proxy_host, count=1)
+                if self._is_trusted_api_host(api_host):
+                    return f"https://{api_host}"
+                logger.warning(
+                    "Ignoring untrusted proxy-ep host %r — falling back to enterprise default",
+                    api_host,
+                )
+        return f"https://copilot-api.{self.domain}"
+
 
 class CopilotLM(BaseLM):
     """
@@ -315,6 +409,8 @@ class CopilotLM(BaseLM):
     ``~/.config/copilot-dspy/token.json``.
     """
 
+    # Documented default; get_api_base() is the runtime source of truth and may
+    # return a different URL for enterprise domains.
     COPILOT_API_BASE = "https://api.githubcopilot.com"
     REQUEST_TIMEOUT = 60
 
@@ -326,6 +422,7 @@ class CopilotLM(BaseLM):
         max_tokens: int = 2048,
         top_p: float = 1.0,
         token_manager: Optional[CopilotTokenManager] = None,
+        enterprise_domain: Optional[str] = None,
     ):
         """
         Args:
@@ -335,12 +432,16 @@ class CopilotLM(BaseLM):
             max_tokens: Maximum tokens in each response.
             top_p: Nucleus sampling parameter.
             token_manager: Optional custom token manager (default: new instance).
+            enterprise_domain: Optional GitHub Enterprise Server domain (e.g.
+                ``"parexel.ghe.com"``). Overrides the ``COPILOT_ENTERPRISE_DOMAIN``
+                env var. When unset, routes to the public github.com Copilot API.
         """
         super().__init__(model=model)
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.top_p = top_p
-        self.token_manager = token_manager or CopilotTokenManager()
+        self._enterprise_domain = enterprise_domain
+        self.token_manager = token_manager or CopilotTokenManager(enterprise_domain=enterprise_domain)
         self.cache = CopilotLMCache(ttl_seconds=cache_ttl)
         self._http = _make_retry_session()
         self._metrics_lock = threading.Lock()
@@ -404,6 +505,7 @@ class CopilotLM(BaseLM):
             max_tokens=self.max_tokens,
             top_p=self.top_p,
             token_manager=self.token_manager,
+            enterprise_domain=self._enterprise_domain,
         )
         # Share the token manager so all copies authenticate only once and
         # reuse the same in-memory token state (avoids parallel device-flow
@@ -477,7 +579,8 @@ class CopilotLM(BaseLM):
         """
         http = session if session is not None else self._http
         token = self.token_manager.get_token()
-        url = f"{self.COPILOT_API_BASE}/chat/completions"
+        base = self.token_manager.get_api_base()
+        url = f"{base}/chat/completions"
 
         for attempt in range(3):
             headers = {
